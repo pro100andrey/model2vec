@@ -35,7 +35,7 @@ class EmbeddingWorker {
   /// Embeds [batch] on the worker isolate.
   Future<List<Float32List>> embedBatch(
     List<String> batch, {
-    int maxLength = 512,
+    int? maxLength,
   }) => _protocol.embedBatch(batch, maxLength: maxLength);
 
   /// Tears the worker down, failing any outstanding requests.

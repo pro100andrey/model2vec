@@ -6,13 +6,13 @@ import 'channel.dart';
 import 'exception.dart';
 
 /// The request payload sent to an embedding worker over a [Channel].
-typedef EmbedRequest = ({List<String> batch, int maxLength});
+typedef EmbedRequest = ({List<String> batch, int? maxLength});
 
 class _Request {
   _Request(this.batch, this.maxLength) : completer = Completer();
 
   final List<String> batch;
-  final int maxLength;
+  final int? maxLength;
   final Completer<List<Float32List>> completer;
 }
 
@@ -47,7 +47,7 @@ class WorkerProtocol {
   /// serviced one at a time, in submission order.
   Future<List<Float32List>> embedBatch(
     List<String> batch, {
-    required int maxLength,
+    required int? maxLength,
   }) {
     if (!_acceptingRequests) {
       return .error(

@@ -12,7 +12,7 @@ import 'package:model2vec/model2vec.dart';
 Future<void> main() async {
   // 1. Load with a progress bar. On a cache hit this jumps straight to `Ready`;
   //    the byte counts only move while the weights actually download.
-  const modelId = 'minishlab/potion-base-2M';
+  const modelId = 'minishlab/blink-8M-int8';
   stdout.writeln('Loading $modelId…');
   await for (final progress in Model2Vec.loadModelWithProgress(modelId)) {
     _renderProgress(progress);

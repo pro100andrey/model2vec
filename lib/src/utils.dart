@@ -13,8 +13,8 @@ final class Model2VecUtils {
   /// If either vector is a zero vector, this method safely returns `0.0`
   /// instead of `NaN`.
   ///
-  /// If the vectors are already L2-normalized (which is the default for most
-  /// Potion models), this is mathematically equivalent to the [dotProduct].
+  /// If the vectors are already L2-normalized (which is the default for Blink
+  /// models), this is mathematically equivalent to the [dotProduct].
   static double cosineSimilarity(Float32List a, Float32List b) {
     if (a.length != b.length) {
       throw ArgumentError(

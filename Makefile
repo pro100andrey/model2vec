@@ -20,10 +20,8 @@ test:
 
 # Run benchmarks
 benchmark:
-	@echo "Running Benchmarks for Potion Models..."
-	@BENCH_MODEL=minishlab/potion-base-2M dart run benchmark/embedding_benchmark.dart
-	@BENCH_MODEL=minishlab/potion-base-8M dart run benchmark/embedding_benchmark.dart
-	@BENCH_MODEL=minishlab/potion-multilingual-128M dart run benchmark/embedding_benchmark.dart
+	@echo "Running Benchmarks for Blink & Shimmer Models..."
+	@dart run benchmark/embedding_benchmark.dart
 
 # Clean build artifacts
 clean:

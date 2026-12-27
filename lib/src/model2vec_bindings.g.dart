@@ -11,6 +11,64 @@ library;
 
 import 'dart:ffi' as ffi;
 
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+    ffi.Size,
+    ffi.Size,
+    ffi.Double,
+    ffi.Double,
+    ffi.Double,
+    ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
+    ffi.Pointer<ffi.Pointer<ffi.Float>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+  )
+>()
+external int encode_sparse_documents(
+  ffi.Pointer<ffi.Pointer<ffi.Char>> texts_ptr,
+  int count,
+  int max_length,
+  double k1,
+  double length_exponent,
+  double pool_exponent,
+  ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indptr,
+  ffi.Pointer<ffi.Size> out_indptr_len,
+  ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indices,
+  ffi.Pointer<ffi.Pointer<ffi.Float>> out_values,
+  ffi.Pointer<ffi.Size> out_nnz,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+    ffi.Size,
+    ffi.Size,
+    ffi.Double,
+    ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
+    ffi.Pointer<ffi.Pointer<ffi.Float>>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+  )
+>()
+external int encode_sparse_queries(
+  ffi.Pointer<ffi.Pointer<ffi.Char>> texts_ptr,
+  int count,
+  int max_length,
+  double norm_coefficient,
+  ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indptr,
+  ffi.Pointer<ffi.Size> out_indptr_len,
+  ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indices,
+  ffi.Pointer<ffi.Pointer<ffi.Float>> out_values,
+  ffi.Pointer<ffi.Size> out_nnz,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
 @ffi.Native<ffi.Int Function(ffi.Pointer<ffi.Pointer<ffi.Char>>)>()
 external int free_embedder(
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
@@ -22,9 +80,20 @@ external void free_floats(
   int len,
 );
 
+@ffi.Native<ffi.Int Function(ffi.Pointer<ffi.Pointer<ffi.Char>>)>()
+external int free_sparse(
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
 @ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Char>)>()
 external void free_string(
   ffi.Pointer<ffi.Char> s,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<ffi.Uint32>, ffi.Size)>()
+external void free_u32s(
+  ffi.Pointer<ffi.Uint32> ptr,
+  int len,
 );
 
 @ffi.Native<
@@ -70,6 +139,14 @@ external int generate_embedding(
 @ffi.Native<
   ffi.Int Function(ffi.Pointer<ffi.Int>, ffi.Pointer<ffi.Pointer<ffi.Char>>)
 >()
+external int get_default_max_length(
+  ffi.Pointer<ffi.Int> out_value,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<
+  ffi.Int Function(ffi.Pointer<ffi.Int>, ffi.Pointer<ffi.Pointer<ffi.Char>>)
+>()
 external int get_embedding_dimension(
   ffi.Pointer<ffi.Int> out_value,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
@@ -97,6 +174,29 @@ external int get_median_token_length(
 );
 
 @ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Double>,
+    ffi.Pointer<ffi.Double>,
+    ffi.Pointer<ffi.Double>,
+    ffi.Pointer<ffi.Double>,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+  )
+>()
+external int get_sparse_info(
+  ffi.Pointer<ffi.Int> out_dim,
+  ffi.Pointer<ffi.Int> out_max_length,
+  ffi.Pointer<ffi.Int> out_median_token_length,
+  ffi.Pointer<ffi.Double> out_k1,
+  ffi.Pointer<ffi.Double> out_norm_coeff,
+  ffi.Pointer<ffi.Double> out_length_exp,
+  ffi.Pointer<ffi.Double> out_pool_exp,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<
   ffi.Int Function(ffi.Pointer<ffi.Int>, ffi.Pointer<ffi.Pointer<ffi.Char>>)
 >()
 external int get_vocabulary_size(
@@ -111,6 +211,7 @@ external int get_vocabulary_size(
     ffi.Pointer<ffi.Char>,
     ffi.Int,
     ffi.Pointer<ffi.Char>,
+    ffi.Int,
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
   )
 >()
@@ -119,6 +220,47 @@ external int init_embedder_advanced(
   ffi.Pointer<ffi.Char> hf_token,
   ffi.Pointer<ffi.Char> cache_dir,
   int normalize,
+  ffi.Pointer<ffi.Char> subfolder,
+  int quantize_int8,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<ffi.UnsignedChar>,
+    ffi.Size,
+    ffi.Pointer<ffi.UnsignedChar>,
+    ffi.Size,
+    ffi.Pointer<ffi.UnsignedChar>,
+    ffi.Size,
+    ffi.Int,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+  )
+>()
+external int init_embedder_from_bytes(
+  ffi.Pointer<ffi.UnsignedChar> tokenizer_ptr,
+  int tokenizer_len,
+  ffi.Pointer<ffi.UnsignedChar> model_ptr,
+  int model_len,
+  ffi.Pointer<ffi.UnsignedChar> config_ptr,
+  int config_len,
+  int quantize_int8,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+  )
+>()
+external int init_sparse_advanced(
+  ffi.Pointer<ffi.Char> model_path,
+  ffi.Pointer<ffi.Char> hf_token,
+  ffi.Pointer<ffi.Char> cache_dir,
   ffi.Pointer<ffi.Char> subfolder,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
 );
@@ -134,7 +276,7 @@ external int init_embedder_advanced(
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
   )
 >()
-external int init_embedder_from_bytes(
+external int init_sparse_from_bytes(
   ffi.Pointer<ffi.UnsignedChar> tokenizer_ptr,
   int tokenizer_len,
   ffi.Pointer<ffi.UnsignedChar> model_ptr,
@@ -155,8 +297,32 @@ external int is_normalized(
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
 );
 
+@ffi.Native<
+  ffi.Int Function(ffi.Pointer<ffi.Int>, ffi.Pointer<ffi.Pointer<ffi.Char>>)
+>()
+external int is_quantized(
+  ffi.Pointer<ffi.Int> out_value,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<ffi.Int Function()>()
+external int is_sparse_loaded();
+
 @ffi.Native<ffi.Void Function()>()
 external void reset_load_progress();
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+  )
+>()
+external int sparse_tokenize(
+  ffi.Pointer<ffi.Char> text,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_json,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
 
 @ffi.Native<
   ffi.Int Function(

@@ -57,7 +57,7 @@ class EmbeddingPool {
   /// call runs on a (potentially) different worker, in parallel.
   Future<List<Float32List>> embedBatch(
     List<String> batch, {
-    int maxLength = 512,
+    int? maxLength,
   }) {
     final worker = _leastBusyIndex();
     _inFlight[worker]++;
@@ -74,7 +74,7 @@ class EmbeddingPool {
   /// windows to bound memory.
   Future<List<List<Float32List>>> embedBatches(
     List<List<String>> batches, {
-    int maxLength = 512,
+    int? maxLength,
   }) => .wait(
     batches.map((batch) => embedBatch(batch, maxLength: maxLength)),
   );

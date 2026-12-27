@@ -12,8 +12,8 @@ with no server, no Python, and no network after the model is cached.
 
 ## Features
 
-- **Fast & local** — embeddings in microseconds; fully offline once a model is cached.
-- **Hugging Face models** — load any Potion model by id (auto-download + cache), a local directory, or raw bytes.
+- **Fast & local** — embeddings in microseconds; fully offline once a model is cached; pure-Rust `FastWordPiece` tokenizer and zero-copy `mmap` weights.
+- **Hugging Face models** — load any Blink (dense) or Shimmer (sparse) model by id (auto-download + cache), a local directory, or raw bytes.
 - **Scales** — batch embedding (Rust SIMD), background isolates, a streaming API for millions of rows, and a worker pool across CPU cores.
 - **Built-in retrieval** — an on-device `EmbeddingIndex` (cosine search, int8 quantization, disk persistence) plus vector math (cosine, MMR, pooling, quantization).
 - **Native Assets** — the Rust library builds automatically on `pub get`; nothing to link, bundle, or ship.
@@ -37,8 +37,8 @@ Requirements:
 import 'package:model2vec/model2vec.dart';
 
 void main() {
-  // One active model per process; the native library loads automatically.
-  Model2Vec.loadModel('minishlab/potion-base-2M'); // downloads on first run
+  // One active dense model per process; the native library loads automatically.
+  Model2Vec.loadModel('minishlab/blink-8M-int8'); // downloads on first run (~7.4 MB)
 
   final a = Model2Vec.generateEmbedding('I love programming in Dart');
   final b = Model2Vec.generateEmbedding('Dart is a great language');
@@ -58,17 +58,27 @@ void main() {
 
 ## Models
 
-Load any of these by id, or browse the typed catalog at `Model2Vec.recommendedModels`.
+Load any dense model by id via `Model2Vec.loadModel`, or browse the typed
+catalogs at `Model2Vec.recommendedModels` and
+`SparseModel2Vec.recommendedModels`.
+
+### Blink (dense models)
 
 | Model | Params | Dim | Language | Best for |
 | ----- | ------ | --- | -------- | -------- |
-| [`potion-base-2M`](https://huggingface.co/minishlab/potion-base-2M) | 1.8M | 64 | English | Smallest, very fast |
-| [`potion-base-4M`](https://huggingface.co/minishlab/potion-base-4M) | 3.7M | 128 | English | Small and efficient |
-| [`potion-base-8M`](https://huggingface.co/minishlab/potion-base-8M) | 7.5M | 256 | English | Balanced default |
-| [`potion-base-32M`](https://huggingface.co/minishlab/potion-base-32M) | 32.3M | 512 | English | Large and accurate |
-| [`potion-retrieval-32M`](https://huggingface.co/minishlab/potion-retrieval-32M) | 32.3M | 512 | English | RAG / retrieval |
-| [`potion-code-16M`](https://huggingface.co/minishlab/potion-code-16M) | 16M | 384 | Code | Code search |
-| [`potion-multilingual-128M`](https://huggingface.co/minishlab/potion-multilingual-128M) | 128M | 768 | 101 languages | Multilingual tasks |
+| [`blink-8M`](https://huggingface.co/minishlab/blink-8M) | 7.7M | 256 | English | Flagship fast English model (~31 MB) |
+| [`blink-multilingual-64M`](https://huggingface.co/minishlab/blink-multilingual-64M) | 64M | 256 | 100+ languages | Flagship multilingual model |
+| [`blink-code-16M`](https://huggingface.co/minishlab/blink-code-16M) | 16M | 256 | Code | Flagship code retrieval |
+| [`blink-8M-int8`](https://huggingface.co/minishlab/blink-8M-int8) | 7.7M | 256 | English | Pre-quantized int8 (~7.4 MB) |
+| [`blink-multilingual-64M-int8`](https://huggingface.co/minishlab/blink-multilingual-64M-int8) | 64M | 256 | 100+ languages | Pre-quantized int8 (~61 MB) |
+| [`blink-code-16M-int8`](https://huggingface.co/minishlab/blink-code-16M-int8) | 16M | 256 | Code | Pre-quantized int8 (~16 MB) |
+
+### Shimmer (sparse BM25 replacement)
+
+| Model | Params | Vocab | Language | Best for |
+| ----- | ------ | ----- | -------- | -------- |
+| [`shimmer`](https://huggingface.co/minishlab/shimmer) | 76K | 30,000 | English | Tiny (~831 KB) lexical retrieval |
+| [`shimmer-multilingual`](https://huggingface.co/minishlab/shimmer-multilingual) | 3.0M | 250,000 | 100+ languages | Multilingual lexical retrieval |
 
 ## Guide
 
@@ -109,7 +119,7 @@ it on a background isolate; because the native model is a single process-global,
 becomes visible to every isolate once loaded.
 
 ```dart
-await Model2Vec.loadModelAsync('minishlab/potion-base-2M');
+await Model2Vec.loadModelAsync('minishlab/blink-8M-int8');
 ```
 
 To show a progress bar for that download, use `loadModelWithProgress` — it streams
@@ -117,7 +127,7 @@ To show a progress bar for that download, use `loadModelWithProgress` — it str
 local path jumps straight there; a failed load surfaces as a stream error):
 
 ```dart
-await for (final p in Model2Vec.loadModelWithProgress('minishlab/potion-base-8M')) {
+await for (final p in Model2Vec.loadModelWithProgress('minishlab/blink-8M')) {
   switch (p.phase) {
     case LoadPhase.downloading:
       print('${((p.fraction ?? 0) * 100).round()}%'); // fraction is null until size is known
@@ -176,6 +186,43 @@ final reloaded = EmbeddingIndex.fromBytes(index.toBytes());
 
 Use `Model2VecUtils.maximalMarginalRelevance` to rerank for diverse results.
 
+### INT8 models & load-time quantization
+
+Pre-quantized `-int8` Blink models stay `i8` in memory (4× smaller) and pool
+with integer accumulation. You can also quantize any float model on load:
+
+```dart
+// Pre-quantized native INT8 model (~8 MB in memory)
+Model2Vec.loadModel('minishlab/blink-8M-int8');
+
+// Or quantize a float model on the fly (~4× smaller, cosine > 0.999)
+Model2Vec.loadModel('minishlab/blink-8M', quantizeInt8: true);
+print(Model2Vec.isQuantized); // true
+print(Model2Vec.defaultMaxLength); // 8192 (read from config.json)
+```
+
+### Sparse lexical retrieval (Shimmer)
+
+`SparseModel2Vec` loads sparse BM25-replacement models in a separate native
+slot so a dense model and a sparse model can stay loaded side-by-side for hybrid
+retrieval:
+
+```dart
+await SparseModel2Vec.loadModelAsync('minishlab/shimmer');
+
+final index = SparseIndex();
+index.add(
+  'doc-1',
+  SparseModel2Vec.encodeDocument('Reset your password in account settings.'),
+  payload: 'Reset your password in account settings.',
+);
+
+final query = SparseModel2Vec.encodeQuery('How do I reset my password?');
+for (final hit in index.search(query, topK: 5)) {
+  print('${hit.score.toStringAsFixed(3)}  ${hit.payload}');
+}
+```
+
 ### Parallel embedding & lifecycle
 
 ```dart
@@ -201,34 +248,46 @@ The essentials:
 `loadModelAsync` · `loadModelAdvancedAsync` · `loadModelWithProgress` ·
 `generateEmbedding` · `generateBatchEmbeddings` · `generateEmbeddingAsync` ·
 `generateBatchEmbeddingsAsync` · `generateEmbeddingStream` · `tokenize` ·
-`isInitialized` · `modelInfo` · `unloadModel` · `recommendedModels` ·
-`embeddingDimension` · `vocabularySize` · `isNormalized` · `medianTokenLength`.
+`isInitialized` · `isQuantized` · `defaultMaxLength` · `modelInfo` ·
+`unloadModel` · `recommendedModels` · `embeddingDimension` · `vocabularySize` ·
+`isNormalized` · `medianTokenLength`.
+
+**`SparseModel2Vec`** — `loadModel` · `loadModelAdvanced` ·
+`loadModelFromBytes` · `loadModelAsync` · `loadModelAdvancedAsync` ·
+`loadModelWithProgress` · `encodeQuery` · `encodeQueries` ·
+`encodeQueryAsync` · `encodeQueriesAsync` · `encodeDocument` ·
+`encodeDocuments` · `encodeDocumentAsync` · `encodeDocumentsAsync` ·
+`tokenize` · `isInitialized` · `dimension` · `defaultMaxLength` ·
+`medianTokenLength` · `modelInfo` · `unloadModel` · `recommendedModels`.
 
 **`Model2VecUtils`** — `cosineSimilarity` · `cosineDistance` · `euclideanDistance` ·
 `dotProduct` · `similaritySearchWithScores` · `maximalMarginalRelevance` ·
 `normalize` · `meanPooling` · `quantizeToInt8` · `dequantizeInt8` ·
 `pairwiseSimilarity` · `toBase64` · `fromBase64`.
 
-**Types** — `EmbeddingIndex` (on-device vector store), `EmbeddingPool` (parallel
+**Types** — `EmbeddingIndex` (dense vector store), `SparseIndex` (inverted
+sparse index), `SparseVector`, `SparseModelInfo`, `EmbeddingPool` (parallel
 embedding), `chunkText` (overlapping chunker), `ModelInfo`, `LoadProgress` /
-`LoadPhase`, `RecommendedModel`, `Model2VecException` / `Model2VecErrorKind`.
+`LoadPhase`, `RecommendedModel` / `ModelFamily`, `Model2VecException` /
+`Model2VecErrorKind`.
 
 ## Performance
 
-Single-vector math runs natively in Dart with zero FFI overhead; batch generation
-uses the Rust engine's SIMD. Measured on an Apple Silicon laptop from an AOT
-`dart build` bundle, best of 3 runs (absolute numbers vary by machine):
+Measured in isolated subprocesses on Linux against the release LTO native
+library (`libm2v_ffi.so`, 3.6 MB pure Rust), warm OS cache, best of 2 runs
+(absolute numbers vary by machine):
 
-| Model | Load (cached) | Single embedding | Batch of 32 |
-| ----- | ------------- | ---------------- | ----------- |
-| `potion-base-2M` | 21 ms | 240 μs | 3.8 ms |
-| `potion-base-4M` | 22 ms | 248 μs | 3.8 ms |
-| `potion-base-8M` | 24 ms | 251 μs | 4.0 ms |
-| `potion-base-32M` | 66 ms | 254 μs | 4.3 ms |
-| `potion-multilingual-128M` | 841 ms | 312 μs | 4.1 ms |
+| Model | Load (cached) | Δ `RssAnon` (RAM) | Single | Batch of 32 |
+| ----- | ------------- | ----------------- | ------ | ----------- |
+| `blink-8M-int8` *(native int8 mmap)* | 26.5 ms | 7.0 MB | 6.1 μs | 0.28 ms |
+| `blink-8M` *(f32 mmap)* | 24.4 ms | 7.0 MB | 5.3 μs | 0.22 ms |
+| `blink-8M` *(`quantizeInt8: true`)* | 93.9 ms | 14.3 MB | 6.7 μs | 0.11 ms |
+| `shimmer` *(sparse mmap)* | 27.9 ms | 7.2 MB | 11.1 μs (query) / 17.8 μs (doc) | 0.11 ms |
 
-A single embedding is a few hundred microseconds; `similaritySearchWithScores`
-over 100,000 vectors takes **< 100 ms** in pure Dart.
+Model weights are memory-mapped zero-copy (`mmap`) and demand-paged by the OS,
+so private heap memory stays flat around ~7 MB for 8M models even for float32
+tables; `similaritySearchWithScores` over 100,000 vectors takes **< 100 ms** in
+pure Dart.
 
 ## Deployment
 
@@ -269,7 +328,7 @@ dart test
 
 ## Credits
 
-Model2Vec and the Potion models are by [MinishLab](https://github.com/MinishLab).
+Model2Vec, Blink, and Shimmer are by [MinishLab](https://github.com/MinishLab).
 This package's Rust core draws on their
 [model2vec-rs](https://github.com/MinishLab/model2vec-rs).
 

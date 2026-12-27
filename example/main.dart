@@ -9,7 +9,7 @@ import 'package:model2vec/model2vec.dart';
 /// `rag_example.dart` for local retrieval (RAG).
 Future<void> main() async {
   // Loads the model on a background isolate, downloading it on first run.
-  await Model2Vec.loadModelAsync('minishlab/potion-base-2M');
+  await Model2Vec.loadModelAsync('minishlab/blink-8M-int8');
 
   final kitten = Model2Vec.generateEmbedding('A cute little kitten');
   final puppy = Model2Vec.generateEmbedding('A small puppy');

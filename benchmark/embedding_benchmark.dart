@@ -27,55 +27,128 @@ class BatchEmbeddingBenchmark extends BenchmarkBase {
   }
 }
 
+class SparseQueryBenchmark extends BenchmarkBase {
+  SparseQueryBenchmark() : super('Query');
+
+  @override
+  void run() {
+    SparseModel2Vec.encodeQuery(testText);
+  }
+}
+
+class SparseDocBatchBenchmark extends BenchmarkBase {
+  SparseDocBatchBenchmark() : super('Docs (32)');
+
+  @override
+  void run() {
+    SparseModel2Vec.encodeDocuments(batchTexts);
+  }
+}
+
+/// Reads Linux private anonymous RSS (`RssAnon`) in MB, or `null` on other OS.
+double? _readRssAnonMb() {
+  final file = File('/proc/self/status');
+  if (!file.existsSync()) {
+    return null;
+  }
+  for (final line in file.readAsLinesSync()) {
+    if (line.startsWith('RssAnon:')) {
+      final kb = int.tryParse(line.split(RegExp(r'\s+'))[1]);
+      return kb == null ? null : kb / 1024.0;
+    }
+  }
+  return null;
+}
+
 void main() {
   batchTexts = List.generate(32, (i) => '$testText #$i');
 
-  final models = [
-    'minishlab/potion-base-2M',
-    'minishlab/potion-base-4M',
-    'minishlab/potion-base-8M',
-    'minishlab/potion-base-32M',
-    'minishlab/potion-multilingual-128M',
+  const denseModels = [
+    (id: 'minishlab/blink-8M-int8', quantize: false),
+    (id: 'minishlab/blink-8M', quantize: false),
+    (id: 'minishlab/blink-8M', quantize: true),
+  ];
+
+  const sparseModels = [
+    'minishlab/shimmer',
   ];
 
   stdout
     ..writeln('=== Model2Vec Performance Benchmark ===')
-    ..writeln(
-      'Warming up models (Downloading to cache, this may take a while)...',
-    );
+    ..writeln('Warming up models (downloading to cache if needed)...');
 
-  for (final model in models) {
-    stdout.write('Warming up $model... ');
+  for (final m in denseModels) {
+    final label = m.quantize ? '${m.id} (quantizeInt8)' : m.id;
+    stdout.write('Warming up $label... ');
     final watch = Stopwatch()..start();
-    Model2Vec.loadModel(model);
+    Model2Vec.loadModel(m.id, quantizeInt8: m.quantize);
     watch.stop();
     stdout.writeln('Done in ${watch.elapsedMilliseconds} ms.');
   }
+  Model2Vec.unloadModel();
+
+  for (final id in sparseModels) {
+    stdout.write('Warming up $id... ');
+    final watch = Stopwatch()..start();
+    SparseModel2Vec.loadModel(id);
+    watch.stop();
+    stdout.writeln('Done in ${watch.elapsedMilliseconds} ms.');
+  }
+  SparseModel2Vec.unloadModel();
 
   stdout
-    ..writeln('\n--- Benchmark Results ---')
+    ..writeln('\n--- Dense Benchmark Results ---')
     ..writeln(
-      '| Model | Load Time (Cache) | Single Embedding | Batch (32) |',
+      '| Model | Load (Cache) | Δ RssAnon | Single | Batch (32) |',
     )
-    ..writeln('|---|---|---|---|');
+    ..writeln('|---|---:|---:|---:|---:|');
 
-  for (final model in models) {
-    // Measure Load Time (Already cached)
+  for (final m in denseModels) {
+    Model2Vec.unloadModel();
+    final before = _readRssAnonMb();
     final watch = Stopwatch()..start();
-    Model2Vec.loadModel(model);
+    Model2Vec.loadModel(m.id, quantizeInt8: m.quantize);
     watch.stop();
-    final loadTime = '${watch.elapsedMilliseconds} ms';
+    final after = _readRssAnonMb();
+    final memStr = (before != null && after != null)
+        ? '${(after - before).toStringAsFixed(1)} MB'
+        : 'n/a';
 
-    // Measure Single Embedding
-    final singleBench = EmbeddingBenchmark();
-    final singleScore = singleBench.measure(); // Microseconds per run
-    final singleStr = '${singleScore.toStringAsFixed(1)} μs';
+    final singleUs = EmbeddingBenchmark().measure();
+    final batchMs = BatchEmbeddingBenchmark().measure() / 1000.0;
+    final label = m.quantize ? '${m.id} (quantizeInt8)' : m.id;
 
-    // Measure Batch Embedding
-    final batchBench = BatchEmbeddingBenchmark();
-    final batchScore = batchBench.measure(); // Microseconds per run
-    final batchStr = '${(batchScore / 1000).toStringAsFixed(2)} ms';
+    stdout.writeln(
+      '| `$label` | ${watch.elapsedMilliseconds} ms | $memStr | '
+      '${singleUs.toStringAsFixed(1)} μs | ${batchMs.toStringAsFixed(2)} ms |',
+    );
+  }
+  Model2Vec.unloadModel();
 
-    stdout.writeln('| `$model` | $loadTime | $singleStr | $batchStr |');
+  stdout
+    ..writeln('\n--- Sparse Benchmark Results ---')
+    ..writeln(
+      '| Model | Load (Cache) | Δ RssAnon | Query | Docs (32) |',
+    )
+    ..writeln('|---|---:|---:|---:|---:|');
+
+  for (final id in sparseModels) {
+    SparseModel2Vec.unloadModel();
+    final before = _readRssAnonMb();
+    final watch = Stopwatch()..start();
+    SparseModel2Vec.loadModel(id);
+    watch.stop();
+    final after = _readRssAnonMb();
+    final memStr = (before != null && after != null)
+        ? '${(after - before).toStringAsFixed(1)} MB'
+        : 'n/a';
+
+    final queryUs = SparseQueryBenchmark().measure();
+    final docsMs = SparseDocBatchBenchmark().measure() / 1000.0;
+
+    stdout.writeln(
+      '| `$id` | ${watch.elapsedMilliseconds} ms | $memStr | '
+      '${queryUs.toStringAsFixed(1)} μs | ${docsMs.toStringAsFixed(2)} ms |',
+    );
   }
 }

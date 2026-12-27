@@ -1,24 +1,33 @@
-use anyhow::{anyhow, Context, Result};
-use half::f16;
+use anyhow::{anyhow, bail, Context, Result};
 use hf_hub::api::sync::{ApiBuilder, ApiRepo};
 use hf_hub::api::Progress;
 use hf_hub::Cache;
+use memmap2::Mmap;
 use rayon::prelude::*;
 use safetensors::{tensor::Dtype, SafeTensors};
 use serde_json::Value;
-use std::borrow::Cow;
+use std::cell::RefCell;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tokenizers::{ModelWrapper, Tokenizer};
+
+use crate::tokenizer::FastWordPiece;
+
+/// Default `max_length` when a model's `config.json` does not set one.
+pub const DEFAULT_MAX_LENGTH: usize = 512;
+
+/// Largest left shift `quantize_int8` stores for a row.
+const MAX_SHIFT: u32 = 4;
+
+thread_local! {
+    static SCRATCH_IDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
 
 // --- Load progress -------------------------------------------------------
-// Only one model is ever loading at a time (the model is a process global), so
-// progress lives in process-global atomics that any isolate can poll while the
-// load itself runs on another. The phase codes below are mirrored on the Dart
-// side (see model2vec.h and load_progress.dart).
 
 /// No load in progress.
 pub const PHASE_IDLE: u8 = 0;
@@ -35,16 +44,14 @@ static LOAD_PHASE: AtomicU8 = AtomicU8::new(PHASE_IDLE);
 static LOAD_DOWNLOADED: AtomicUsize = AtomicUsize::new(0);
 static LOAD_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
-/// Arms progress for a fresh load: zeroes the byte counters and enters the
-/// resolving phase. Called at the start of a load and by the caller before it,
-/// so a previous load's terminal state is never observed as the new one's.
+/// Arms progress for a fresh load.
 pub fn begin_load() {
     LOAD_DOWNLOADED.store(0, Ordering::Relaxed);
     LOAD_TOTAL.store(0, Ordering::Relaxed);
     LOAD_PHASE.store(PHASE_RESOLVING, Ordering::Relaxed);
 }
 
-fn set_phase(phase: u8) {
+pub(crate) fn set_phase(phase: u8) {
     LOAD_PHASE.store(phase, Ordering::Relaxed);
 }
 
@@ -57,7 +64,6 @@ pub fn load_progress() -> (u8, usize, usize) {
     )
 }
 
-/// hf-hub download sink that writes progress into the global load state.
 struct AtomicProgress;
 
 impl Progress for AtomicProgress {
@@ -77,36 +83,151 @@ impl Progress for AtomicProgress {
     }
 }
 
-/// Static embedding model for Model2Vec.
-///
-/// `embeddings` is a flat, row-major `rows * cols` buffer: row `r` (a token's
-/// vector) is `embeddings[r * cols .. (r + 1) * cols]`. Keeping it a plain slice
-/// (rather than an ndarray) lets the pooling loop iterate contiguous `&[f32]`
-/// rows, which the compiler auto-vectorizes.
+// --- Zero-copy backing store ---------------------------------------------
+
+/// Contiguous read-only slice backed either by an owned `Vec<T>` or directly
+/// by a page-aligned region of an `Arc<Mmap>` (zero heap allocation, demand
+/// paged by the OS).
+pub(crate) enum Backing<T: 'static> {
+    Owned(Vec<T>),
+    Mmap {
+        _mmap: Arc<Mmap>,
+        ptr: *const T,
+        len: usize,
+    },
+}
+
+// SAFETY: `Mmap` is read-only and immutable after creation; `ptr` remains valid
+// for as long as `_mmap` stays alive inside the same enum variant.
+unsafe impl<T: Send> Send for Backing<T> {}
+unsafe impl<T: Sync> Sync for Backing<T> {}
+
+impl<T: Clone> Clone for Backing<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Backing::Owned(v) => Backing::Owned(v.clone()),
+            Backing::Mmap { _mmap, ptr, len } => Backing::Mmap {
+                _mmap: Arc::clone(_mmap),
+                ptr: *ptr,
+                len: *len,
+            },
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Backing<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&**self, f)
+    }
+}
+
+impl<T> Deref for Backing<T> {
+    type Target = [T];
+
+    #[inline]
+    fn deref(&self) -> &[T] {
+        match self {
+            Backing::Owned(v) => v,
+            Backing::Mmap { ptr, len, .. } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+        }
+    }
+}
+
+/// Maps `raw` directly from `mmap` when running little-endian, aligned for
+/// `T`, and contained within `mmap`; otherwise decodes into an owned `Vec<T>`.
+pub(crate) fn backing_from_slice<T: Copy + 'static>(
+    mmap: Option<&Arc<Mmap>>,
+    raw: &[u8],
+    count: usize,
+    decode: impl FnOnce(&[u8]) -> Vec<T>,
+) -> Result<Backing<T>> {
+    let expected = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or_else(|| anyhow!("tensor byte length overflow"))?;
+    if raw.len() != expected {
+        bail!("tensor byte length {} != expected {expected}", raw.len());
+    }
+    if count == 0 {
+        return Ok(Backing::Owned(Vec::new()));
+    }
+    if cfg!(target_endian = "little") {
+        if let Some(m) = mmap {
+            let base = m.as_ptr() as usize;
+            let start = raw.as_ptr() as usize;
+            let in_bounds =
+                start >= base && start.saturating_add(raw.len()) <= base.saturating_add(m.len());
+            if in_bounds && start.is_multiple_of(std::mem::align_of::<T>()) {
+                return Ok(Backing::Mmap {
+                    _mmap: Arc::clone(m),
+                    ptr: raw.as_ptr().cast::<T>(),
+                    len: count,
+                });
+            }
+        }
+    }
+    Ok(Backing::Owned(decode(raw)))
+}
+
+/// Dense embedding table stored in its native element type, row-major
+/// (`rows * cols`).
+#[derive(Debug, Clone)]
+pub enum Embeddings {
+    F32(Backing<f32>),
+    I8(Backing<i8>),
+}
+
+/// Dense static embedding model for Blink models (`F32` or native `I8`).
 #[derive(Debug, Clone)]
 pub struct StaticModel {
-    pub tokenizer: Tokenizer,
-    embeddings: Cow<'static, [f32]>,
+    pub tokenizer: FastWordPiece,
+    embeddings: Embeddings,
     rows: usize,
     cols: usize,
-    weights: Option<Cow<'static, [f32]>>,
-    token_mapping: Option<Cow<'static, [usize]>>,
+    /// Per-column scale applied to the pooled integer sum (set by `quantize_int8`).
+    col_scales: Option<Vec<f32>>,
+    /// Per-row left shift applied in the integer sum (set by `quantize_int8`).
+    row_shifts: Option<Vec<u8>>,
     normalize: bool,
     median_token_length: usize,
     unk_token_id: Option<usize>,
+    default_max_length: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
-struct ModelFiles {
-    tokenizer: PathBuf,
-    model: PathBuf,
-    config: PathBuf,
+pub(crate) struct ModelFiles {
+    pub(crate) tokenizer: PathBuf,
+    pub(crate) model: PathBuf,
+    pub(crate) config: PathBuf,
 }
 
-fn match_local_layout(config_base: &Path, model_base: &Path, config_file: &str) -> Option<ModelFiles> {
-    let config = config_base.join(config_file);
-    let tokenizer = model_base.join("tokenizer.json");
-    let model = model_base.join("model.safetensors");
+pub(crate) fn decode_f32(raw: &[u8]) -> Vec<f32> {
+    raw.chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+pub(crate) fn config_max_length(cfg: &Value) -> Result<Option<usize>> {
+    match cfg.get("max_length") {
+        None => Ok(Some(DEFAULT_MAX_LENGTH)),
+        Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| anyhow!("invalid max_length in config.json: {value}")),
+    }
+}
+
+pub(crate) fn truncate_str(s: &str, max_tokens: usize, median_len: usize) -> &str {
+    s.char_indices()
+        .nth(max_tokens.saturating_mul(median_len))
+        .map_or(s, |(byte_idx, _)| &s[..byte_idx])
+}
+
+fn match_local_layout(folder: &Path) -> Option<ModelFiles> {
+    let config = folder.join("config.json");
+    let tokenizer = folder.join("tokenizer.json");
+    let model = folder.join("model.safetensors");
     (config.exists() && tokenizer.exists() && model.exists()).then_some(ModelFiles {
         tokenizer,
         model,
@@ -114,19 +235,16 @@ fn match_local_layout(config_base: &Path, model_base: &Path, config_file: &str) 
     })
 }
 
-fn decode_token_mapping(dtype: Dtype, raw: &[u8]) -> Result<Vec<usize>> {
-    let mapping = match dtype {
-        Dtype::I64 => raw
-            .chunks_exact(8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()) as usize)
-            .collect(),
-        Dtype::I32 => raw
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes(b.try_into().unwrap()) as usize)
-            .collect(),
-        other => return Err(anyhow!("unsupported mapping dtype: {:?}", other)),
-    };
-    Ok(mapping)
+fn match_cached_layout(cache: &Cache, repo_id: &str, prefix: &str) -> Option<ModelFiles> {
+    let model_cache = cache.model(repo_id.to_owned());
+    let config = model_cache.get(&format!("{prefix}config.json"))?;
+    let tokenizer = model_cache.get(&format!("{prefix}tokenizer.json"))?;
+    let model = model_cache.get(&format!("{prefix}model.safetensors"))?;
+    Some(ModelFiles {
+        tokenizer,
+        model,
+        config,
+    })
 }
 
 fn is_not_found(e: &hf_hub::api::sync::ApiError) -> bool {
@@ -139,32 +257,24 @@ fn is_not_found(e: &hf_hub::api::sync::ApiError) -> bool {
     false
 }
 
-fn match_hub_layout(
-    repo: &ApiRepo,
-    cache: &Cache,
-    repo_id: &str,
-    config_prefix: &str,
-    model_prefix: &str,
-    config_file: &str,
-) -> Result<Option<ModelFiles>> {
-    let fetch = |path: String| -> Result<Option<PathBuf>> {
-        match repo.get(&path) {
-            Ok(p) => Ok(Some(p)),
-            Err(e) if is_not_found(&e) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    };
-    let Some(config) = fetch(format!("{config_prefix}{config_file}"))? else { return Ok(None); };
-    let Some(tokenizer) = fetch(format!("{model_prefix}tokenizer.json"))? else { return Ok(None); };
-    let model_file = format!("{model_prefix}model.safetensors");
-    let Some(model) = fetch_weights_with_progress(repo, cache, repo_id, model_file)? else { return Ok(None); };
-    Ok(Some(ModelFiles { tokenizer, model, config }))
+fn is_unauthorized(err: &anyhow::Error) -> bool {
+    use hf_hub::api::sync::ApiError;
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ApiError>(),
+            Some(ApiError::RequestError(e)) if matches!(**e, ureq::Error::StatusCode(401))
+        )
+    })
 }
 
-/// Fetches the (large) weights file, reporting download progress on a cache
-/// miss. A cache hit returns immediately with no download and no progress —
-/// mirroring `ApiRepo::get`, which we can't reuse because it downloads without
-/// a progress hook.
+fn normalize_env_token(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn env_hf_token() -> Option<String> {
+    normalize_env_token(std::env::var("HF_TOKEN").ok())
+}
+
 fn fetch_weights_with_progress(
     repo: &ApiRepo,
     cache: &Cache,
@@ -181,26 +291,30 @@ fn fetch_weights_with_progress(
     }
 }
 
-fn resolve_local_model_files(folder: &Path) -> Option<ModelFiles> {
-    match_local_layout(folder, folder, "config.json")
-        .or_else(|| match_local_layout(folder, folder, "config_sentence_transformers.json"))
-        .or_else(|| match_local_layout(folder, &folder.join("0_StaticEmbedding"), "config_sentence_transformers.json"))
-        .or_else(|| folder.parent().and_then(|p| match_local_layout(p, folder, "config_sentence_transformers.json")))
-}
-
-fn resolve_hub_model_files(repo: &ApiRepo, cache: &Cache, repo_id: &str, prefix: &str) -> Result<ModelFiles> {
-    let sub_prefix = format!("{prefix}0_StaticEmbedding/");
-    let trimmed = prefix.trim_end_matches('/');
-    let parent = match Path::new(trimmed).parent() {
-        Some(path) if !path.as_os_str().is_empty() => format!("{}/", path.display()),
-        _ => String::new(),
+fn resolve_hub_model_files(
+    repo: &ApiRepo,
+    cache: &Cache,
+    repo_id: &str,
+    prefix: &str,
+) -> Result<ModelFiles> {
+    let fetch = |path: String| -> Result<Option<PathBuf>> {
+        match repo.get(&path) {
+            Ok(p) => Ok(Some(p)),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     };
-
-    if let Some(f) = match_hub_layout(repo, cache, repo_id, prefix, prefix, "config.json")? { return Ok(f); }
-    if let Some(f) = match_hub_layout(repo, cache, repo_id, prefix, prefix, "config_sentence_transformers.json")? { return Ok(f); }
-    if let Some(f) = match_hub_layout(repo, cache, repo_id, prefix, &sub_prefix, "config_sentence_transformers.json")? { return Ok(f); }
-    match_hub_layout(repo, cache, repo_id, &parent, prefix, "config_sentence_transformers.json")?
-        .ok_or_else(|| anyhow!("no valid model layout found in '{prefix}'"))
+    let config = fetch(format!("{prefix}config.json"))?
+        .ok_or_else(|| anyhow!("missing config.json in '{prefix}'"))?;
+    let tokenizer = fetch(format!("{prefix}tokenizer.json"))?
+        .ok_or_else(|| anyhow!("missing tokenizer.json in '{prefix}'"))?;
+    let model = fetch_weights_with_progress(repo, cache, repo_id, format!("{prefix}model.safetensors"))?
+        .ok_or_else(|| anyhow!("missing model.safetensors in '{prefix}'"))?;
+    Ok(ModelFiles {
+        tokenizer,
+        model,
+        config,
+    })
 }
 
 impl StaticModel {
@@ -215,47 +329,81 @@ impl StaticModel {
         M: AsRef<[u8]>,
         C: AsRef<[u8]>,
     {
-        let tokenizer = Tokenizer::from_bytes(tokenizer_bytes).map_err(|e| anyhow!("failed to load tokenizer: {e}"))?;
-        let cfg: Value = serde_json::from_slice(config_bytes.as_ref()).context("failed to parse config.json")?;
+        Self::from_bytes_inner(
+            tokenizer_bytes.as_ref(),
+            model_bytes.as_ref(),
+            config_bytes.as_ref(),
+            normalize,
+            None,
+        )
+    }
+
+    fn from_bytes_inner(
+        tokenizer_bytes: &[u8],
+        model_bytes: &[u8],
+        config_bytes: &[u8],
+        normalize: Option<bool>,
+        mmap: Option<&Arc<Mmap>>,
+    ) -> Result<Self> {
+        let tokenizer = FastWordPiece::from_json_bytes(tokenizer_bytes)?;
+        let cfg: Value =
+            serde_json::from_slice(config_bytes).context("failed to parse config.json")?;
         let cfg_norm = cfg.get("normalize").and_then(Value::as_bool).unwrap_or(true);
         let normalize = normalize.unwrap_or(cfg_norm);
+        let default_max_length = config_max_length(&cfg)?;
 
-        let safet = SafeTensors::deserialize(model_bytes.as_ref()).context("failed to parse safetensors")?;
-        let tensor = safet
-            .tensor("embeddings")
-            .or_else(|_| safet.tensor("0"))
-            .or_else(|_| safet.tensor("embedding.weight"))
-            .context("embeddings tensor not found")?;
-
-        let [rows, cols]: [usize; 2] = tensor.shape().try_into().context("embedding tensor is not 2-D")?;
-        let raw = tensor.data();
-        let floats: Vec<f32> = match tensor.dtype() {
-            Dtype::F32 => raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(),
-            Dtype::F16 => raw.chunks_exact(2).map(|b| f16::from_le_bytes(b.try_into().unwrap()).to_f32()).collect(),
-            Dtype::I8 => raw.iter().map(|&b| f32::from(b as i8)).collect(),
-            other => return Err(anyhow!("unsupported tensor dtype: {other:?}")),
-        };
-
-        let weights = match safet.tensor("weights") {
-            Ok(t) => {
-                let raw = t.data();
-                let v: Vec<f32> = match t.dtype() {
-                    Dtype::F64 => raw.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap()) as f32).collect(),
-                    Dtype::F32 => raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(),
-                    Dtype::F16 => raw.chunks_exact(2).map(|b| half::f16::from_le_bytes(b.try_into().unwrap()).to_f32()).collect(),
-                    other => return Err(anyhow!("unsupported weights dtype: {:?}", other)),
-                };
-                Some(v)
+        let safet = SafeTensors::deserialize(model_bytes).context("failed to parse safetensors")?;
+        if safet.tensor("weights").is_ok() || safet.tensor("mapping").is_ok() {
+            bail!(
+                "legacy model format (weights/mapping tensors) is not supported; use a Blink or Shimmer model"
+            );
+        }
+        let tensor = safet.tensor("embeddings").map_err(|_| {
+            if safet.tensor("embeddings.indptr").is_ok() {
+                anyhow!(
+                    "sparse CSR tensors found in model.safetensors; load sparse models (such as shimmer) with SparseModel2Vec instead"
+                )
+            } else {
+                anyhow!("embeddings tensor not found")
             }
-            Err(_) => None,
+        })?;
+
+        let [rows, cols]: [usize; 2] = tensor
+            .shape()
+            .try_into()
+            .context("embedding tensor is not 2-D")?;
+        if cols == 0 {
+            bail!("embedding dimension must be greater than 0");
+        }
+        let count = rows
+            .checked_mul(cols)
+            .ok_or_else(|| anyhow!("embedding shape overflow"))?;
+        let raw = tensor.data();
+        let embeddings = match tensor.dtype() {
+            Dtype::F32 => Embeddings::F32(backing_from_slice(mmap, raw, count, decode_f32)?),
+            Dtype::I8 => Embeddings::I8(backing_from_slice(mmap, raw, count, |b| {
+                b.iter().map(|&v| v as i8).collect()
+            })?),
+            Dtype::F16 => bail!(
+                "unsupported legacy float16 tensor dtype; use a Blink float32 or int8 model"
+            ),
+            other => bail!("unsupported tensor dtype: {other:?}"),
         };
 
-        let token_mapping = match safet.tensor("mapping") {
-            Ok(t) => Some(decode_token_mapping(t.dtype(), t.data())?),
-            Err(_) => None,
-        };
-
-        Self::from_owned(tokenizer, floats, rows, cols, normalize, weights, token_mapping)
+        let median_token_length = tokenizer.median_token_length();
+        let unk_token_id = tokenizer.unk_id();
+        Ok(Self {
+            tokenizer,
+            embeddings,
+            rows,
+            cols,
+            col_scales: None,
+            row_shifts: None,
+            normalize,
+            median_token_length,
+            unk_token_id,
+            default_max_length,
+        })
     }
 
     pub fn from_pretrained<P: AsRef<Path>>(
@@ -270,122 +418,155 @@ impl StaticModel {
         set_phase(PHASE_PARSING);
         let tokenizer_bytes = fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
         let config_bytes = fs::read(&files.config).context("failed to read config.json")?;
-        // The weights file dwarfs the other two; map it instead of reading it
-        // so parsing never holds both the raw file and the decoded f32 table
-        // in memory at once.
         let model_file = fs::File::open(&files.model).context("failed to open model.safetensors")?;
-        // SAFETY: read-only mapping of a file in the model cache, alive only
-        // for the duration of parsing. Concurrent truncation of the mapped
-        // file is the standard, accepted mmap caveat.
-        let model_bytes = unsafe { memmap2::Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?;
-        let model = Self::from_bytes(tokenizer_bytes, &model_bytes[..], config_bytes, normalize)?;
+        // SAFETY: read-only mapping kept alive inside `Backing::Mmap` for as
+        // long as the model stays loaded (dropped immediately if quantized).
+        let mmap = Arc::new(unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?);
+        let model = Self::from_bytes_inner(
+            &tokenizer_bytes,
+            &mmap[..],
+            &config_bytes,
+            normalize,
+            Some(&mmap),
+        )?;
         set_phase(PHASE_DONE);
         Ok(model)
     }
 
+    #[cfg(test)]
     pub fn from_owned(
-        tokenizer: Tokenizer,
+        tokenizer: FastWordPiece,
         embeddings: Vec<f32>,
         rows: usize,
         cols: usize,
         normalize: bool,
-        weights: Option<Vec<f32>>,
-        token_mapping: Option<Vec<usize>>,
     ) -> Result<Self> {
-        if embeddings.len() != rows * cols {
-            return Err(anyhow!("embeddings length {} != rows {} * cols {}", embeddings.len(), rows, cols));
+        if cols == 0 || rows.checked_mul(cols) != Some(embeddings.len()) {
+            bail!(
+                "embeddings length {} != rows {} * cols {}",
+                embeddings.len(),
+                rows,
+                cols
+            );
         }
-        let (median_token_length, unk_token_id) = Self::compute_metadata(&tokenizer)?;
+        let median_token_length = tokenizer.median_token_length();
+        let unk_token_id = tokenizer.unk_id();
         Ok(Self {
             tokenizer,
-            embeddings: Cow::Owned(embeddings),
+            embeddings: Embeddings::F32(Backing::Owned(embeddings)),
             rows,
             cols,
-            weights: weights.map(Cow::Owned),
-            token_mapping: token_mapping.map(Cow::Owned),
+            col_scales: None,
+            row_shifts: None,
             normalize,
             median_token_length,
             unk_token_id,
+            default_max_length: Some(DEFAULT_MAX_LENGTH),
         })
     }
 
-    fn compute_metadata(tokenizer: &Tokenizer) -> Result<(usize, Option<usize>)> {
-        let mut lens: Vec<usize> = tokenizer.get_vocab(false).keys().map(|tk| tk.len()).collect();
-        lens.sort_unstable();
-        let median_token_length = lens.get(lens.len() / 2).copied().unwrap_or(1);
-        // Read the unk token straight off the model rather than serializing the
-        // whole tokenizer (vocab included) to JSON to look up one field.
-        // Unigram stores an unk *id*, not a token, so it stays None — exactly
-        // what the old JSON lookup of "unk_token" yielded for it.
-        let unk_token: Option<&str> = match tokenizer.get_model() {
-            ModelWrapper::WordPiece(m) => Some(&m.unk_token),
-            ModelWrapper::WordLevel(m) => Some(&m.unk_token),
-            ModelWrapper::BPE(m) => m.unk_token.as_deref(),
-            ModelWrapper::Unigram(_) => None,
-        };
-        let unk_token_id = if let Some(tok) = unk_token {
-            let id = tokenizer.token_to_id(tok).ok_or_else(|| anyhow!("unk_token '{tok}' not found"))?;
-            Some(id as usize)
-        } else {
-            None
-        };
-        Ok((median_token_length, unk_token_id))
+    #[cfg(test)]
+    pub fn from_owned_i8(
+        tokenizer: FastWordPiece,
+        embeddings: Vec<i8>,
+        rows: usize,
+        cols: usize,
+        normalize: bool,
+    ) -> Result<Self> {
+        if cols == 0 || rows.checked_mul(cols) != Some(embeddings.len()) {
+            bail!(
+                "embeddings length {} != rows {} * cols {}",
+                embeddings.len(),
+                rows,
+                cols
+            );
+        }
+        let median_token_length = tokenizer.median_token_length();
+        let unk_token_id = tokenizer.unk_id();
+        Ok(Self {
+            tokenizer,
+            embeddings: Embeddings::I8(Backing::Owned(embeddings)),
+            rows,
+            cols,
+            col_scales: None,
+            row_shifts: None,
+            normalize,
+            median_token_length,
+            unk_token_id,
+            default_max_length: Some(DEFAULT_MAX_LENGTH),
+        })
     }
 
-    fn truncate_str(s: &str, max_tokens: usize, median_len: usize) -> &str {
-        s.char_indices().nth(max_tokens.saturating_mul(median_len)).map_or(s, |(byte_idx, _)| &s[..byte_idx])
+    /// Streams `f32` embeddings (directly from `mmap` when loaded from disk)
+    /// into `int8` storage using one scale per column and a power-of-two shift
+    /// per row. Already-`int8` models are returned unchanged.
+    pub fn quantize_int8(mut self) -> Self {
+        let Embeddings::F32(table) = &self.embeddings else {
+            return self;
+        };
+        let (data, col_scales, row_shifts) = quantize_columns(table, self.cols);
+        self.embeddings = Embeddings::I8(Backing::Owned(data));
+        self.col_scales = Some(col_scales);
+        self.row_shifts = Some(row_shifts);
+        self
     }
 
-    /// The `dim`-length embedding row for token `r`, or an error if `r` is
-    /// outside the table (a malformed model), so a bad id becomes a typed error
-    /// rather than an out-of-bounds panic.
-    fn row(&self, r: usize) -> Result<&[f32]> {
+    fn row_f32<'a>(&self, table: &'a [f32], r: usize) -> Result<&'a [f32]> {
         let dim = self.cols;
-        self.embeddings
+        table
+            .get(r * dim..r * dim + dim)
+            .ok_or_else(|| anyhow!("token row {r} out of range (vocab size {})", self.rows))
+    }
+
+    fn row_i8<'a>(&self, table: &'a [i8], r: usize) -> Result<&'a [i8]> {
+        let dim = self.cols;
+        table
             .get(r * dim..r * dim + dim)
             .ok_or_else(|| anyhow!("token row {r} out of range (vocab size {})", self.rows))
     }
 
     /// Encodes `sentences` into one flat, row-major `sentences.len() * cols`
-    /// buffer — a single allocation for the whole batch, with no per-sentence
-    /// `Vec`. Sentences within a batch are pooled in parallel: each one owns a
-    /// disjoint `cols`-sized chunk of the output.
+    /// buffer using thread-local scratch token-ID buffers.
     pub fn encode_flat(
         &self,
         sentences: &[String],
         max_length: Option<usize>,
-        batch_size: usize,
+        _batch_size: usize,
     ) -> Result<Vec<f32>> {
         let dim = self.cols;
-        let mut out = vec![0.0f32; sentences.len() * dim];
-        for (batch, out_batch) in sentences
-            .chunks(batch_size)
-            .zip(out.chunks_mut(batch_size * dim))
-        {
-            let truncated: Vec<&str> = batch.iter().map(|text| {
-                max_length.map(|max_tok| Self::truncate_str(text, max_tok, self.median_token_length)).unwrap_or(text.as_str())
-            }).collect();
-            let encodings = self.tokenizer
-                .encode_batch_fast(truncated, false)
-                .map_err(|e| anyhow!("tokenization failed: {e}"))?;
-            if encodings.len() == 1 {
-                // A lone sentence isn't worth a trip through the thread pool.
-                self.pool_into(encodings[0].get_ids(), max_length, out_batch)?;
-            } else {
-                encodings
-                    .par_iter()
-                    .zip(out_batch.par_chunks_mut(dim))
-                    .try_for_each(|(encoding, dst)| self.pool_into(encoding.get_ids(), max_length, dst))?;
-            }
+        let mut out = vec![0.0_f32; sentences.len() * dim];
+        if sentences.len() == 1 {
+            self.encode_one_into(&sentences[0], max_length, &mut out)?;
+        } else if !sentences.is_empty() {
+            sentences
+                .par_iter()
+                .zip(out.par_chunks_mut(dim))
+                .try_for_each(|(text, dst)| self.encode_one_into(text, max_length, dst))?;
         }
         Ok(out)
     }
 
+    fn encode_one_into(
+        &self,
+        text: &str,
+        max_length: Option<usize>,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        let truncated = max_length
+            .map(|max_tok| truncate_str(text, max_tok, self.median_token_length))
+            .unwrap_or(text);
+        SCRATCH_IDS.with(|cell| {
+            let mut ids = cell.borrow_mut();
+            ids.clear();
+            self.tokenizer.encode_ids_into(truncated, &mut ids);
+            self.pool_into(&ids, max_length, dst)
+        })
+    }
+
     /// Mean-pools `ids` — skipping unk tokens, then keeping at most
-    /// `max_tokens` — into `dst`, an already-zeroed `cols`-length slice. Empty
-    /// input leaves the zero vector.
+    /// `max_tokens` — into `dst`, an already-zeroed `cols`-length slice.
     fn pool_into(&self, ids: &[u32], max_tokens: Option<usize>, dst: &mut [f32]) -> Result<()> {
-        let mut count = 0usize;
+        let mut count = 0_usize;
         let tokens = ids
             .iter()
             .map(|&id| id as usize)
@@ -393,36 +574,54 @@ impl StaticModel {
             .take(max_tokens.unwrap_or(usize::MAX))
             .inspect(|_| count += 1);
 
-        match (&self.weights, &self.token_mapping) {
-            (Some(weights), Some(mapping)) => {
+        match &self.embeddings {
+            Embeddings::F32(table) => {
                 for tok in tokens {
-                    let row_idx = mapping.get(tok).copied().unwrap_or(tok);
-                    let scale = weights.get(tok).copied().unwrap_or(1.0);
-                    for (s, &v) in dst.iter_mut().zip(self.row(row_idx)?) {
-                        *s += v * scale;
-                    }
-                }
-            }
-            (Some(weights), None) => {
-                for tok in tokens {
-                    let scale = weights.get(tok).copied().unwrap_or(1.0);
-                    for (s, &v) in dst.iter_mut().zip(self.row(tok)?) {
-                        *s += v * scale;
-                    }
-                }
-            }
-            (None, Some(mapping)) => {
-                for tok in tokens {
-                    let row_idx = mapping.get(tok).copied().unwrap_or(tok);
-                    for (s, &v) in dst.iter_mut().zip(self.row(row_idx)?) {
+                    for (s, &v) in dst.iter_mut().zip(self.row_f32(table, tok)?) {
                         *s += v;
                     }
                 }
             }
-            (None, None) => {
+            Embeddings::I8(table) => {
+                let max_shift = if self.row_shifts.is_some() {
+                    MAX_SHIFT
+                } else {
+                    0
+                };
+                let per_chunk = i32::MAX as usize / (128 << max_shift);
+                let mut acc = vec![0_i32; self.cols];
+                let mut in_chunk = 0_usize;
+
                 for tok in tokens {
-                    for (s, &v) in dst.iter_mut().zip(self.row(tok)?) {
-                        *s += v;
+                    let row = self.row_i8(table, tok)?;
+                    if let Some(shifts) = &self.row_shifts {
+                        let shift = u32::from(shifts.get(tok).copied().unwrap_or(0));
+                        for (a, &v) in acc.iter_mut().zip(row) {
+                            *a += i32::from(v) << shift;
+                        }
+                    } else {
+                        for (a, &v) in acc.iter_mut().zip(row) {
+                            *a += i32::from(v);
+                        }
+                    }
+                    in_chunk += 1;
+                    if in_chunk == per_chunk {
+                        for (d, a) in dst.iter_mut().zip(&mut acc) {
+                            *d += *a as f32;
+                            *a = 0;
+                        }
+                        in_chunk = 0;
+                    }
+                }
+
+                if in_chunk > 0 {
+                    for (d, &a) in dst.iter_mut().zip(&acc) {
+                        *d += a as f32;
+                    }
+                }
+                if let Some(col_scales) = &self.col_scales {
+                    for (d, &c) in dst.iter_mut().zip(col_scales) {
+                        *d *= c;
                     }
                 }
             }
@@ -431,15 +630,15 @@ impl StaticModel {
         if count == 0 {
             return Ok(());
         }
-        // One scaling pass instead of two division passes. Dividing by the
-        // token count and then by the mean's norm collapses to dividing by the
-        // raw sum's norm; the near-zero guard is still evaluated against the
-        // mean's norm so its threshold keeps its old meaning.
         let inv = 1.0 / count as f32;
         let scale = if self.normalize {
             let raw_sq: f32 = dst.iter().map(|&v| v * v).sum();
             let mean_sq = raw_sq * inv * inv;
-            if mean_sq > 1e-12 { raw_sq.sqrt().recip() } else { inv }
+            if mean_sq > 1e-12 {
+                raw_sq.sqrt().recip()
+            } else {
+                inv
+            }
         } else {
             inv
         };
@@ -449,13 +648,70 @@ impl StaticModel {
         Ok(())
     }
 
-    pub fn dim(&self) -> usize { self.cols }
-    pub fn vocabulary_size(&self) -> usize { self.rows }
-    pub fn is_normalized(&self) -> bool { self.normalize }
-    pub fn median_token_length(&self) -> usize { self.median_token_length }
+    pub fn dim(&self) -> usize {
+        self.cols
+    }
+    pub fn vocabulary_size(&self) -> usize {
+        self.rows
+    }
+    pub fn is_normalized(&self) -> bool {
+        self.normalize
+    }
+    pub fn median_token_length(&self) -> usize {
+        self.median_token_length
+    }
+    pub fn is_quantized(&self) -> bool {
+        matches!(self.embeddings, Embeddings::I8(_))
+    }
+    pub fn default_max_length(&self) -> Option<usize> {
+        self.default_max_length
+    }
 }
 
-fn resolve_model_files<P: AsRef<Path>>(
+/// Int8 quantization with one scale per column and a power-of-two scale per
+/// row: `x[i][j]` is stored as `q[i][j] * 2^(shift[i] - MAX_SHIFT) * col_scale[j]`.
+fn quantize_columns(table: &[f32], dim: usize) -> (Vec<i8>, Vec<f32>, Vec<u8>) {
+    let dim = dim.max(1);
+    let mut col_max = vec![0.0_f32; dim];
+    for row in table.chunks_exact(dim) {
+        for (m, &v) in col_max.iter_mut().zip(row) {
+            *m = m.max(v.abs());
+        }
+    }
+    let unit: Vec<f32> = col_max.iter().map(|&m| m / 127.0).collect();
+    let mut data = Vec::with_capacity(table.len());
+    let mut shifts = Vec::with_capacity(table.len() / dim);
+    for row in table.chunks_exact(dim) {
+        let units = |v: f32, u: f32| {
+            if u > 0.0 {
+                f64::from(v) / f64::from(u)
+            } else {
+                0.0
+            }
+        };
+        let peak = row
+            .iter()
+            .zip(&unit)
+            .map(|(&v, &u)| units(v, u).abs())
+            .fold(0.0, f64::max);
+        let mut up = 0;
+        while up < MAX_SHIFT && peak * f64::from(1_u32 << (up + 1)) <= 127.0 {
+            up += 1;
+        }
+        let factor = f64::from(1_u32 << up);
+        data.extend(
+            row.iter()
+                .zip(&unit)
+                .map(|(&v, &u)| (units(v, u) * factor).round().clamp(-127.0, 127.0) as i8),
+        );
+        shifts.push((MAX_SHIFT - up) as u8);
+    }
+    let scale = f32::powi(2.0, -(MAX_SHIFT as i32));
+    let col_scales = unit.iter().map(|&u| u * scale).collect();
+    (data, col_scales, shifts)
+}
+
+pub(crate) fn resolve_model_files<P: AsRef<Path>>(
     repo_or_path: P,
     token: Option<&str>,
     cache_dir: Option<&Path>,
@@ -463,159 +719,264 @@ fn resolve_model_files<P: AsRef<Path>>(
 ) -> Result<ModelFiles> {
     let base = repo_or_path.as_ref();
     if base.exists() {
-        let folder = subfolder.map(|s| base.join(s)).unwrap_or_else(|| base.to_path_buf());
-        return resolve_local_model_files(&folder).ok_or_else(|| anyhow!("no valid model layout found in {folder:?}"));
+        let folder = subfolder
+            .map(|s| base.join(s))
+            .unwrap_or_else(|| base.to_path_buf());
+        return match_local_layout(&folder).ok_or_else(|| {
+            anyhow!("no valid model layout (config.json, tokenizer.json, model.safetensors) in {folder:?}")
+        });
     }
-    download_model_files(repo_or_path.as_ref().to_string_lossy().as_ref(), token, cache_dir, subfolder)
+    download_model_files(
+        repo_or_path.as_ref().to_string_lossy().as_ref(),
+        token,
+        cache_dir,
+        subfolder,
+    )
 }
 
-fn download_model_files(repo_id: &str, token: Option<&str>, cache_dir: Option<&Path>, subfolder: Option<&str>) -> Result<ModelFiles> {
-    // Own the cache so we can both drive the hf-hub API and check it directly
-    // for a weights cache hit (matching ApiBuilder: default location, or the
-    // caller's cache_dir).
+fn download_model_files(
+    repo_id: &str,
+    token: Option<&str>,
+    cache_dir: Option<&Path>,
+    subfolder: Option<&str>,
+) -> Result<ModelFiles> {
     let cache = match cache_dir {
         Some(path) => Cache::new(path.to_path_buf()),
         None => Cache::default(),
     };
-    let mut builder = ApiBuilder::from_cache(cache.clone());
-    if let Some(tok) = token { builder = builder.with_token(Some(tok.to_string())); }
+    let prefix = subfolder.map(|s| format!("{s}/")).unwrap_or_default();
 
-    let result = (|| {
+    // Fast path: return cached files directly without constructing ApiBuilder/TLS.
+    if let Some(files) = match_cached_layout(&cache, repo_id, &prefix) {
+        return Ok(files);
+    }
+
+    let try_fetch = |override_token: Option<Option<String>>| -> Result<ModelFiles> {
+        let mut builder = ApiBuilder::from_cache(cache.clone());
+        if let Some(tok_opt) = override_token {
+            builder = builder.with_token(tok_opt);
+        }
         let api = builder.build().context("hf-hub API init failed")?;
         let repo = api.model(repo_id.to_owned());
-        let prefix = subfolder.map(|s| format!("{s}/")).unwrap_or_default();
         resolve_hub_model_files(&repo, &cache, repo_id, &prefix)
-            .with_context(|| format!("could not load '{repo_id}' from HF"))
-    })();
-    result
+    };
+
+    let result = if let Some(tok) = token {
+        try_fetch(Some(Some(tok.to_owned())))
+    } else {
+        let initial = env_hf_token().map(Some);
+        match try_fetch(initial) {
+            Err(err) if is_unauthorized(&err) => {
+                begin_load();
+                try_fetch(Some(None))
+            }
+            other => other,
+        }
+    };
+
+    result.with_context(|| format!("could not load '{repo_id}' from HF"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Minimal WordLevel tokenizer: whitespace-split words looked up in a
-    /// four-entry vocab, everything else mapping to `[UNK]` (id 0).
-    const TOKENIZER_JSON: &str = r#"{
+    const TOKENIZER_JSON: &str = r###"{
         "version": "1.0",
-        "truncation": null,
-        "padding": null,
-        "added_tokens": [],
-        "normalizer": null,
-        "pre_tokenizer": {"type": "Whitespace"},
-        "post_processor": null,
-        "decoder": null,
+        "added_tokens": [
+            {"id": 0, "content": "[UNK]", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": {
+            "type": "BertNormalizer",
+            "clean_text": true,
+            "handle_chinese_chars": true,
+            "strip_accents": true,
+            "lowercase": true
+        },
+        "pre_tokenizer": {"type": "BertPreTokenizer"},
         "model": {
-            "type": "WordLevel",
-            "vocab": {"[UNK]": 0, "hello": 1, "world": 2, "foo": 3},
-            "unk_token": "[UNK]"
+            "type": "WordPiece",
+            "unk_token": "[UNK]",
+            "continuing_subword_prefix": "##",
+            "max_input_chars_per_word": 100,
+            "vocab": {"[UNK]": 0, "hello": 1, "world": 2, "foo": 3}
         }
-    }"#;
+    }"###;
 
-    // Rows: 0 = [UNK] (poisoned so a leak into pooling is visible),
-    // 1 = hello, 2 = world, 3 = foo. dim = 2.
     const EMBEDDINGS: [f32; 8] = [100.0, 100.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
 
-    fn model(normalize: bool, weights: Option<Vec<f32>>, mapping: Option<Vec<usize>>) -> StaticModel {
-        let tokenizer = Tokenizer::from_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
-        StaticModel::from_owned(tokenizer, EMBEDDINGS.to_vec(), 4, 2, normalize, weights, mapping).unwrap()
+    fn model(normalize: bool) -> StaticModel {
+        let tokenizer = FastWordPiece::from_json_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        StaticModel::from_owned(tokenizer, EMBEDDINGS.to_vec(), 4, 2, normalize).unwrap()
     }
 
-    fn encode(m: &StaticModel, texts: &[&str], max_length: Option<usize>, batch_size: usize) -> Vec<f32> {
+    fn encode(m: &StaticModel, texts: &[&str], max_length: Option<usize>) -> Vec<f32> {
         let sentences: Vec<String> = texts.iter().map(|s| s.to_string()).collect();
-        m.encode_flat(&sentences, max_length, batch_size).unwrap()
+        m.encode_flat(&sentences, max_length, 32).unwrap()
     }
 
     fn assert_close(actual: &[f32], expected: &[f32]) {
-        assert_eq!(actual.len(), expected.len(), "length mismatch: {actual:?} vs {expected:?}");
+        assert_eq!(actual.len(), expected.len());
         for (a, e) in actual.iter().zip(expected) {
             assert!((a - e).abs() < 1e-5, "expected {expected:?}, got {actual:?}");
         }
     }
 
+    fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        dot / (na * nb)
+    }
+
+    fn make_safetensors(entries: &[(&str, &str, Vec<usize>, &[u8])]) -> Vec<u8> {
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for &(name, dtype, ref shape, raw) in entries {
+            let start = data.len();
+            data.extend_from_slice(raw);
+            let end = data.len();
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+        while !header_bytes.len().is_multiple_of(8) {
+            header_bytes.push(b' ');
+        }
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + data.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&data);
+        out
+    }
+
     #[test]
-    fn metadata_from_wordlevel_model() {
-        let m = model(false, None, None);
+    fn metadata_and_mean_pooling() {
+        let m = model(false);
         assert_eq!(m.unk_token_id, Some(0));
-        // Sorted token byte-lengths are [3, 5, 5, 5]; the median index is 2.
         assert_eq!(m.median_token_length, 5);
+        assert_close(&encode(&m, &["hello world"], None), &[2.0, 3.0]);
+        assert_close(&encode(&m, &["hello zzz world"], None), &[2.0, 3.0]);
+        assert_close(&encode(&m, &[""], None), &[0.0, 0.0]);
     }
 
     #[test]
-    fn mean_pooling() {
-        let m = model(false, None, None);
-        assert_close(&encode(&m, &["hello world"], None, 32), &[2.0, 3.0]);
-    }
-
-    #[test]
-    fn unk_tokens_are_dropped() {
-        let m = model(false, None, None);
-        // "zzz" hits [UNK] (row 0 is poisoned with 100s) and must not count
-        // toward the mean either.
-        assert_close(&encode(&m, &["hello zzz world"], None, 32), &[2.0, 3.0]);
-    }
-
-    #[test]
-    fn empty_input_yields_zero_vector() {
-        let m = model(false, None, None);
-        assert_close(&encode(&m, &[""], None, 32), &[0.0, 0.0]);
-    }
-
-    #[test]
-    fn empty_input_stays_zero_under_normalize() {
-        let m = model(true, None, None);
-        assert_close(&encode(&m, &[""], None, 32), &[0.0, 0.0]);
-    }
-
-    #[test]
-    fn weights_scale_rows_by_token_id() {
-        let m = model(false, Some(vec![1.0, 2.0, 3.0, 4.0]), None);
-        // hello: [1,2]*2, world: [3,4]*3 -> mean [(2+9)/2, (4+12)/2].
-        assert_close(&encode(&m, &["hello world"], None, 32), &[5.5, 8.0]);
-    }
-
-    #[test]
-    fn mapping_redirects_token_to_row() {
-        let m = model(false, None, Some(vec![0, 3, 1, 2]));
-        // hello (tok 1) -> row 3 = [5,6]; world (tok 2) -> row 1 = [1,2].
-        assert_close(&encode(&m, &["hello world"], None, 32), &[3.0, 4.0]);
-    }
-
-    #[test]
-    fn weights_and_mapping_combine() {
-        let m = model(false, Some(vec![1.0, 2.0, 3.0, 4.0]), Some(vec![0, 3, 1, 2]));
-        // hello: row 3 * 2 = [10,12]; world: row 1 * 3 = [3,6] -> mean [6.5, 9].
-        assert_close(&encode(&m, &["hello world"], None, 32), &[6.5, 9.0]);
-    }
-
-    #[test]
-    fn normalized_output_has_unit_norm() {
-        let m = model(true, None, None);
-        let inv_norm = 1.0 / 5.0f32.sqrt();
-        assert_close(&encode(&m, &["hello"], None, 32), &[1.0 * inv_norm, 2.0 * inv_norm]);
+    fn normalized_output_and_empty_input() {
+        let m = model(true);
+        let inv_norm = 1.0 / 5.0_f32.sqrt();
+        assert_close(&encode(&m, &["hello"], None), &[inv_norm, 2.0 * inv_norm]);
+        assert_close(&encode(&m, &[""], None), &[0.0, 0.0]);
     }
 
     #[test]
     fn max_tokens_truncates_after_unk_removal() {
-        let m = model(false, None, None);
-        // [UNK] is filtered first, then the cap applies — so foo survives.
-        let mut dst = vec![0.0f32; 2];
+        let m = model(false);
+        let mut dst = vec![0.0_f32; 2];
         m.pool_into(&[0, 3], Some(1), &mut dst).unwrap();
         assert_close(&dst, &[5.0, 6.0]);
     }
 
     #[test]
     fn batch_output_is_row_major_and_ordered() {
-        let m = model(false, None, None);
-        // batch_size 2 exercises the chunked path with a ragged final chunk.
-        let flat = encode(&m, &["hello", "world", "foo", "hello world", ""], None, 2);
+        let m = model(false);
+        let flat = encode(&m, &["hello", "world", "foo", "hello world", ""], None);
         assert_close(&flat, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 2.0, 3.0, 0.0, 0.0]);
     }
 
     #[test]
-    fn out_of_range_mapping_is_a_typed_error() {
-        let m = model(false, None, Some(vec![9, 9, 9, 9]));
-        let err = m.encode_flat(&["hello".to_string()], None, 32).unwrap_err();
-        assert!(err.to_string().contains("out of range"), "unexpected error: {err}");
+    fn int8_safetensors_stays_quantized_and_pools_integers() {
+        let raw_i8: Vec<u8> = [0_i8, 0, 10, 20, 30, 40, -10, -20]
+            .iter()
+            .map(|&v| v as u8)
+            .collect();
+        let model_bytes = make_safetensors(&[("embeddings", "I8", vec![4, 2], &raw_i8)]);
+        let config_bytes = br#"{"normalize": false, "max_length": 8192}"#;
+        let m = StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &model_bytes, config_bytes, None)
+            .unwrap();
+        assert!(m.is_quantized());
+        assert_eq!(m.default_max_length(), Some(8192));
+        assert_close(&encode(&m, &["hello world"], None), &[20.0, 30.0]);
+    }
+
+    #[test]
+    fn mmap_from_pretrained_is_zero_copy() {
+        let dir = std::env::temp_dir().join(format!("m2v_mmap_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let raw_i8: Vec<u8> = [0_i8, 0, 10, 20, 30, 40, -10, -20]
+            .iter()
+            .map(|&v| v as u8)
+            .collect();
+        let model_bytes = make_safetensors(&[("embeddings", "I8", vec![4, 2], &raw_i8)]);
+        fs::write(dir.join("tokenizer.json"), TOKENIZER_JSON).unwrap();
+        fs::write(dir.join("config.json"), br#"{"normalize": false}"#).unwrap();
+        fs::write(dir.join("model.safetensors"), &model_bytes).unwrap();
+
+        let m = StaticModel::from_pretrained(&dir, None, None, None, None).unwrap();
+        assert!(matches!(m.embeddings, Embeddings::I8(Backing::Mmap { .. })));
+        assert_close(&encode(&m, &["hello world"], None), &[20.0, 30.0]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quantize_int8_preserves_cosine_similarity() {
+        let f32_model = model(true);
+        let q_model = f32_model.clone().quantize_int8();
+        assert!(q_model.is_quantized());
+        let a = encode(&f32_model, &["hello world foo"], None);
+        let b = encode(&q_model, &["hello world foo"], None);
+        assert!(cosine(&a, &b) > 0.999, "cosine dropped: {}", cosine(&a, &b));
+    }
+
+    #[test]
+    fn integer_pooling_handles_minus_128() {
+        let tokenizer = FastWordPiece::from_json_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let m = StaticModel::from_owned_i8(tokenizer, vec![-128; 8], 4, 2, false).unwrap();
+        let mut dst = vec![0.0_f32; 2];
+        m.pool_into(&vec![1_u32; 20_000_000], None, &mut dst).unwrap();
+        assert!((dst[0] + 128.0).abs() < 1e-3 && (dst[1] + 128.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rejects_legacy_f16_and_weights_tensors() {
+        let raw = [0_u8; 16];
+        let f16_bytes = make_safetensors(&[("embeddings", "F16", vec![4, 2], &raw)]);
+        let err = StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &f16_bytes, br#"{}"#, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("legacy float16"), "{err}");
+
+        let raw_f32 = [0_u8; 32];
+        let raw_w = [0_u8; 16];
+        let weighted = make_safetensors(&[
+            ("embeddings", "F32", vec![4, 2], &raw_f32),
+            ("weights", "F32", vec![4], &raw_w),
+        ]);
+        let err2 = StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &weighted, br#"{}"#, None)
+            .unwrap_err();
+        assert!(err2.to_string().contains("legacy model format"), "{err2}");
+    }
+
+    #[test]
+    fn config_max_length_and_env_token_helpers() {
+        let none_cfg: Value = serde_json::from_str(r#"{}"#).unwrap();
+        let null_cfg: Value = serde_json::from_str(r#"{"max_length": null}"#).unwrap();
+        let num_cfg: Value = serde_json::from_str(r#"{"max_length": 8192}"#).unwrap();
+        assert_eq!(config_max_length(&none_cfg).unwrap(), Some(DEFAULT_MAX_LENGTH));
+        assert_eq!(config_max_length(&null_cfg).unwrap(), None);
+        assert_eq!(config_max_length(&num_cfg).unwrap(), Some(8192));
+
+        assert_eq!(normalize_env_token(None), None);
+        assert_eq!(normalize_env_token(Some("  \n ".to_string())), None);
+        assert_eq!(
+            normalize_env_token(Some("  hf_abc123 \n".to_string())),
+            Some("hf_abc123".to_string())
+        );
     }
 }

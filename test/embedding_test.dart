@@ -27,11 +27,11 @@ void main() {
       expect(vector.length, Model2Vec.embeddingDimension);
       expect(vector.length, testModelDim);
 
-      // Exact values for Potion Base 2M on "Hello world"; closeTo absorbs
+      // Exact values for blink-8M-int8 on "Hello world"; closeTo absorbs
       // minor floating-point differences across platforms.
-      expect(vector[0], closeTo(-0.06458017975091934, 1e-6));
-      expect(vector[1], closeTo(-0.15089768171310425, 1e-6));
-      expect(vector[2], closeTo(-0.27086204290390015, 1e-6));
+      expect(vector[0], closeTo(-0.08806579565827748, 1e-5));
+      expect(vector[1], closeTo(-0.030484313881711435, 1e-5));
+      expect(vector[2], closeTo(-0.05419433578970922, 1e-5));
     });
 
     test('empty input returns a full-length vector rather than throwing', () {
@@ -185,10 +185,10 @@ void main() {
       final catKitten = Model2VecUtils.cosineSimilarity(cat, kitten);
       final catSpace = Model2VecUtils.cosineSimilarity(cat, space);
 
-      // Semantically related things should be more similar.
+      // blink-8M-int8 embeddings are well-centered (unrelated pairs near 0).
       expect(catKitten, greaterThan(catSpace));
-      expect(catKitten, greaterThan(0.5));
-      expect(catSpace, lessThan(0.5));
+      expect(catKitten, greaterThan(0.3));
+      expect(catSpace, lessThan(0.2));
     });
   });
 

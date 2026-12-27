@@ -6,6 +6,8 @@ final class ModelInfo {
     required this.vocabularySize,
     required this.isNormalized,
     required this.medianTokenLength,
+    this.isQuantized = false,
+    this.maxLength,
   });
 
   /// Length of the embedding vectors the model produces.
@@ -20,20 +22,36 @@ final class ModelInfo {
   /// Median token length, in characters, across the vocabulary.
   final int medianTokenLength;
 
+  /// Whether the active model stores int8-quantized embeddings in memory.
+  final bool isQuantized;
+
+  /// Default maximum token length configured in `config.json`, or `null` if
+  /// unlimited.
+  final int? maxLength;
+
   @override
   bool operator ==(Object other) =>
       other is ModelInfo &&
       other.dimension == dimension &&
       other.vocabularySize == vocabularySize &&
       other.isNormalized == isNormalized &&
-      other.medianTokenLength == medianTokenLength;
+      other.medianTokenLength == medianTokenLength &&
+      other.isQuantized == isQuantized &&
+      other.maxLength == maxLength;
 
   @override
-  int get hashCode =>
-      Object.hash(dimension, vocabularySize, isNormalized, medianTokenLength);
+  int get hashCode => Object.hash(
+    dimension,
+    vocabularySize,
+    isNormalized,
+    medianTokenLength,
+    isQuantized,
+    maxLength,
+  );
 
   @override
   String toString() =>
       'ModelInfo(dimension: $dimension, vocabularySize: $vocabularySize, '
-      'isNormalized: $isNormalized, medianTokenLength: $medianTokenLength)';
+      'isNormalized: $isNormalized, medianTokenLength: $medianTokenLength, '
+      'isQuantized: $isQuantized, maxLength: $maxLength)';
 }

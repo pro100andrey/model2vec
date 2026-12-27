@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <stdint.h>
 
 /*
  * Error model
@@ -14,8 +15,9 @@
  * --------------
  * The native layer owns every output allocation. `generate_*` write a pointer
  * to a freshly allocated float buffer into `*out_data`; the caller copies it
- * and then releases it with `free_floats(ptr, len)`. String outputs are
- * released with `free_string`.
+ * and then releases it with `free_floats(ptr, len)`. Sparse outputs write
+ * `uint32_t*` buffers released with `free_u32s(ptr, len)`. String outputs are
+ * released with `free_string`. When an output length is 0, the pointer is NULL.
  *
  * Stable error codes (Model2VecErrorKind):
  *   1 not initialized       2 model load failed     3 init from bytes failed
@@ -29,6 +31,7 @@ int init_embedder_advanced(
     const char* cache_dir,
     int normalize,
     const char* subfolder,
+    int quantize_int8,
     char** out_error
 );
 
@@ -39,6 +42,7 @@ int init_embedder_from_bytes(
     size_t model_len,
     const unsigned char* config_ptr,
     size_t config_len,
+    int quantize_int8,
     char** out_error
 );
 
@@ -48,10 +52,16 @@ int get_vocabulary_size(int* out_value, char** out_error);
 
 int is_normalized(int* out_value, char** out_error);
 
+int is_quantized(int* out_value, char** out_error);
+
+/* Writes the configured default max_length, or -1 if unlimited (null). */
+int get_default_max_length(int* out_value, char** out_error);
+
 int get_median_token_length(int* out_value, char** out_error);
 
 int tokenize(const char* text, char** out_json, char** out_error);
 
+/* `max_length == 0` uses the active model's configured default max_length. */
 int generate_embedding(
     const char* text,
     size_t max_length,
@@ -60,6 +70,7 @@ int generate_embedding(
     char** out_error
 );
 
+/* `max_length == 0` uses the active model's configured default max_length. */
 int generate_batch_embeddings_advanced(
     const char** texts_ptr,
     size_t count,
@@ -71,11 +82,87 @@ int generate_batch_embeddings_advanced(
     char** out_error
 );
 
+/*
+ * Sparse static models (e.g. minishlab/shimmer)
+ * ---------------------------------------------
+ * Kept in a separate process-global slot so a dense and a sparse model can stay
+ * loaded side-by-side for hybrid retrieval.
+ * For `encode_sparse_*`: `max_length == 0` uses the model's config default;
+ * `NaN` for `norm_coefficient`, `k1`, `length_exponent`, or `pool_exponent`
+ * uses the model's config default.
+ */
+
+int init_sparse_advanced(
+    const char* model_path,
+    const char* hf_token,
+    const char* cache_dir,
+    const char* subfolder,
+    char** out_error
+);
+
+int init_sparse_from_bytes(
+    const unsigned char* tokenizer_ptr,
+    size_t tokenizer_len,
+    const unsigned char* model_ptr,
+    size_t model_len,
+    const unsigned char* config_ptr,
+    size_t config_len,
+    char** out_error
+);
+
+int is_sparse_loaded(void);
+
+int free_sparse(char** out_error);
+
+/* `*out_max_length` is -1 when unlimited (null in config.json). */
+int get_sparse_info(
+    int* out_dim,
+    int* out_max_length,
+    int* out_median_token_length,
+    double* out_k1,
+    double* out_norm_coeff,
+    double* out_length_exp,
+    double* out_pool_exp,
+    char** out_error
+);
+
+int sparse_tokenize(const char* text, char** out_json, char** out_error);
+
+int encode_sparse_queries(
+    const char** texts_ptr,
+    size_t count,
+    size_t max_length,
+    double norm_coefficient,
+    uint32_t** out_indptr,
+    size_t* out_indptr_len,
+    uint32_t** out_indices,
+    float** out_values,
+    size_t* out_nnz,
+    char** out_error
+);
+
+int encode_sparse_documents(
+    const char** texts_ptr,
+    size_t count,
+    size_t max_length,
+    double k1,
+    double length_exponent,
+    double pool_exponent,
+    uint32_t** out_indptr,
+    size_t* out_indptr_len,
+    uint32_t** out_indices,
+    float** out_values,
+    size_t* out_nnz,
+    char** out_error
+);
+
 void free_string(char* s);
 
 void free_floats(float* ptr, size_t len);
 
-int is_model_loaded();
+void free_u32s(uint32_t* ptr, size_t len);
+
+int is_model_loaded(void);
 
 int free_embedder(char** out_error);
 

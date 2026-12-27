@@ -1,20 +1,29 @@
-// Shared fixtures for the core Model2Vec integration tests.
-//
-// The native model is a single process-global, so every core test file loads
-// one of these known models. Centralizing the ids and their dimensions here
-// removes the magic numbers that used to be duplicated across the suite.
+// Shared fixtures for the Model2Vec integration tests.
 
-/// Small, fast English model used as the default fixture across the suite.
-const testModelId = 'minishlab/potion-base-2M';
+/// Default pre-quantized INT8 Blink English model.
+const testModelId = 'minishlab/blink-8M-int8';
 
 /// Embedding dimension of [testModelId].
-const testModelDim = 64;
+const testModelDim = 256;
 
-/// Conservative lower bound on the vocabulary size of [testModelId].
-const testModelVocabMin = 20000;
+/// Vocabulary size of [testModelId].
+const testModelVocabSize = 30000;
 
-/// A second, larger model used to exercise model switching.
-const largeModelId = 'minishlab/potion-base-8M';
+/// Default `max_length` configured in [testModelId]'s `config.json`.
+const testModelMaxLength = 8192;
 
-/// Embedding dimension of [largeModelId].
-const largeModelDim = 256;
+/// Float32 counterpart used to exercise model switching and load-time
+/// `quantizeInt8`.
+const floatModelId = 'minishlab/blink-8M';
+
+/// Embedding dimension of [floatModelId].
+const floatModelDim = 256;
+
+/// Sparse BM25-replacement model (Shimmer).
+const shimmerModelId = 'minishlab/shimmer';
+
+/// Vocabulary dimension of [shimmerModelId].
+const shimmerDim = 30000;
+
+/// Default `max_length` configured in [shimmerModelId]'s `config.json`.
+const shimmerMaxLength = 2048;

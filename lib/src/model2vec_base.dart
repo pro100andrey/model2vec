@@ -13,12 +13,14 @@ import 'model2vec_bindings.g.dart' as native;
 import 'model_info.dart';
 import 'recommended_model.dart';
 
-/// The main entry point for the Model2Vec library.
+/// The main entry point for dense Model2Vec static embedding models (Blink
+/// family).
 ///
-/// The native layer keeps a single active model per process, so this type is a
-/// stateless namespace of static operations rather than something you
-/// instantiate. The native library is located automatically through the Dart
-/// SDK's code-asset resolver — there is nothing to boot or inject.
+/// The native layer keeps a single active dense model per process (separate
+/// from `SparseModel2Vec`), so this type is a stateless namespace of static
+/// operations rather than something you instantiate. The native library is
+/// located automatically through the Dart SDK's code-asset resolver — there is
+/// nothing to boot or inject.
 // ignore: avoid_classes_with_only_static_members
 abstract final class Model2Vec {
   /// Whether a model is currently loaded. Unlike the metadata getters, this
@@ -40,6 +42,22 @@ abstract final class Model2Vec {
   /// Throws a [Model2VecException] if no model has been initialized yet.
   static bool get isNormalized => _readInt(native.is_normalized) == 1;
 
+  /// Returns `true` if the active model keeps int8-quantized embeddings in
+  /// memory (either loaded from an `-int8` model or quantized on load with
+  /// `quantizeInt8: true`).
+  ///
+  /// Throws a [Model2VecException] if no model has been initialized yet.
+  static bool get isQuantized => _readInt(native.is_quantized) == 1;
+
+  /// Returns the model's configured default maximum token length from
+  /// `config.json` (e.g. `8192` for Blink), or `null` if unlimited.
+  ///
+  /// Throws a [Model2VecException] if no model has been initialized yet.
+  static int? get defaultMaxLength {
+    final value = _readInt(native.get_default_max_length);
+    return value < 0 ? null : value;
+  }
+
   /// Returns the median length (in characters) of tokens in the vocabulary.
   ///
   /// Throws a [Model2VecException] if no model has been initialized yet.
@@ -54,6 +72,8 @@ abstract final class Model2Vec {
     vocabularySize: vocabularySize,
     isNormalized: isNormalized,
     medianTokenLength: medianTokenLength,
+    isQuantized: isQuantized,
+    maxLength: defaultMaxLength,
   );
 
   static int _readInt(
@@ -84,17 +104,21 @@ abstract final class Model2Vec {
     }
   });
 
-  /// Loads a model from a Hugging Face repo id or a local directory path,
-  /// replacing any currently active model.
+  /// Loads a dense model from a Hugging Face repo id or a local directory path,
+  /// replacing any currently active dense model.
   ///
-  /// [modelPath] can be a repo id like `minishlab/potion-base-8M` or a path to
-  /// a directory containing `model.safetensors`, `config.json` and
-  /// `tokenizer.json`.
+  /// [modelPath] can be a repo id like `minishlab/blink-8M` or
+  /// `minishlab/blink-8M-int8`, or a path to a directory containing
+  /// `model.safetensors`, `config.json` and `tokenizer.json`.
+  ///
+  /// Set [quantizeInt8] to `true` to quantize floating-point weights to int8 on
+  /// load (~4x smaller in memory with near-identical output). Models that are
+  /// already int8 are kept as-is.
   ///
   /// This is synchronous and blocks the calling isolate for the whole load,
   /// including the first download. Use [loadModelAsync] to load off-thread.
-  static void loadModel(String modelPath) =>
-      loadModelAdvanced(modelPath: modelPath);
+  static void loadModel(String modelPath, {bool quantizeInt8 = false}) =>
+      loadModelAdvanced(modelPath: modelPath, quantizeInt8: quantizeInt8);
 
   /// Advanced model loading with additional options.
   ///
@@ -103,12 +127,14 @@ abstract final class Model2Vec {
   /// - [cacheDirectory]: Optional path to store downloaded models.
   /// - [normalize]: Whether to L2-normalize output embeddings.
   /// - [subfolder]: Optional subfolder within the repo/path.
+  /// - [quantizeInt8]: Whether to quantize float weights to int8 on load.
   static void loadModelAdvanced({
     required String modelPath,
     String? hfToken,
     String? cacheDirectory,
     bool? normalize,
     String? subfolder,
+    bool quantizeInt8 = false,
   }) => using((arena) {
     final pathPtr = modelPath.toNativeUtf8(allocator: arena).cast<Char>();
     final tokenPtr = hfToken == null
@@ -130,6 +156,7 @@ abstract final class Model2Vec {
         cachePtr,
         normInt,
         subPtr,
+        quantizeInt8 ? 1 : 0,
         outError,
       ),
       outError,
@@ -141,10 +168,12 @@ abstract final class Model2Vec {
   /// - [tokenizerBytes]: Content of `tokenizer.json`.
   /// - [modelBytes]: Content of `model.safetensors`.
   /// - [configBytes]: Content of `config.json`.
+  /// - [quantizeInt8]: Whether to quantize float weights to int8 on load.
   static void loadModelFromBytes({
     required Uint8List tokenizerBytes,
     required Uint8List modelBytes,
     required Uint8List configBytes,
+    bool quantizeInt8 = false,
   }) => using((arena) {
     final tPtr = arena<Uint8>(tokenizerBytes.length);
     final mPtr = arena<Uint8>(modelBytes.length);
@@ -163,6 +192,7 @@ abstract final class Model2Vec {
         modelBytes.length,
         cPtr.cast<UnsignedChar>(),
         configBytes.length,
+        quantizeInt8 ? 1 : 0,
         outError,
       ),
       outError,
@@ -177,8 +207,12 @@ abstract final class Model2Vec {
   /// freezes a Flutter UI. The native model is a single process-global, so once
   /// the background isolate has loaded it the model is visible to every isolate
   /// — including the one that awaited this call.
-  static Future<void> loadModelAsync(String modelPath) =>
-      Isolate.run(() => loadModel(modelPath));
+  static Future<void> loadModelAsync(
+    String modelPath, {
+    bool quantizeInt8 = false,
+  }) => Isolate.run(
+    () => loadModel(modelPath, quantizeInt8: quantizeInt8),
+  );
 
   /// Advanced counterpart to [loadModelAsync].
   ///
@@ -191,6 +225,7 @@ abstract final class Model2Vec {
     String? cacheDirectory,
     bool? normalize,
     String? subfolder,
+    bool quantizeInt8 = false,
   }) => Isolate.run(
     () => loadModelAdvanced(
       modelPath: modelPath,
@@ -198,6 +233,7 @@ abstract final class Model2Vec {
       cacheDirectory: cacheDirectory,
       normalize: normalize,
       subfolder: subfolder,
+      quantizeInt8: quantizeInt8,
     ),
   );
 
@@ -229,6 +265,7 @@ abstract final class Model2Vec {
     String? cacheDirectory,
     bool? normalize,
     String? subfolder,
+    bool quantizeInt8 = false,
     Duration pollInterval = const Duration(milliseconds: 100),
   }) async* {
     // Arm progress on this isolate before the load starts, so a previous load's
@@ -241,6 +278,7 @@ abstract final class Model2Vec {
       cacheDirectory: cacheDirectory,
       normalize: normalize,
       subfolder: subfolder,
+      quantizeInt8: quantizeInt8,
     );
 
     // Mirror completion into a flag and a void future the poll loop can race
@@ -295,7 +333,7 @@ abstract final class Model2Vec {
     _ => LoadPhase.resolving, // 0 idle, 1 resolving
   };
 
-  /// Unloads the active model and frees its native memory.
+  /// Unloads the active dense model and frees its native memory.
   ///
   /// Safe to call when no model is loaded. After this, [isInitialized] is
   /// `false` and the metadata getters throw until a model is re-initialized.
@@ -304,95 +342,111 @@ abstract final class Model2Vec {
     _check(native.free_embedder(outError), outError);
   });
 
-  /// Officially recommended Potion models to start from.
+  /// Officially recommended dense static embedding models (Blink).
+  ///
+  /// For sparse retrieval models (`shimmer`, `shimmer-multilingual`), see
+  /// `SparseModel2Vec.recommendedModels`.
   ///
   /// A curated, offline catalog — not fetched from Hugging Face (see
   /// `docs/adr/0003`), since the editorial fields here cannot be fetched.
   // ignore: omit_obvious_property_types  explicit type documents the public API
   static const List<RecommendedModel> recommendedModels = [
+    // --- Blink (float32) ---
     RecommendedModel(
-      id: 'minishlab/potion-base-2M',
-      name: 'Potion Base 2M',
+      id: 'minishlab/blink-8M',
+      name: 'Blink 8M',
       lang: 'English',
-      params: '1.8M',
-      description: 'Smallest English model, very fast.',
+      params: '7.7M',
+      description: 'Flagship fast English model (~31 MB).',
+      dimension: 256,
     ),
     RecommendedModel(
-      id: 'minishlab/potion-base-4M',
-      name: 'Potion Base 4M',
-      lang: 'English',
-      params: '3.7M',
-      description: 'Small and efficient English model.',
+      id: 'minishlab/blink-multilingual-64M',
+      name: 'Blink Multilingual 64M',
+      lang: 'Multilingual (100+)',
+      params: '64M',
+      description: 'Flagship multilingual model covering 100+ languages.',
+      dimension: 256,
     ),
     RecommendedModel(
-      id: 'minishlab/potion-base-8M',
-      name: 'Potion Base 8M',
-      lang: 'English',
-      params: '7.5M',
-      description: 'Balanced English model.',
-    ),
-    RecommendedModel(
-      id: 'minishlab/potion-base-32M',
-      name: 'Potion Base 32M',
-      lang: 'English',
-      params: '32.3M',
-      description: 'Large and accurate English model.',
-    ),
-    RecommendedModel(
-      id: 'minishlab/potion-retrieval-32M',
-      name: 'Potion Retrieval 32M',
-      lang: 'English',
-      params: '32.3M',
-      description: 'Optimized specifically for RAG and retrieval tasks.',
-    ),
-    RecommendedModel(
-      id: 'minishlab/potion-code-16M',
-      name: 'Potion Code 16M',
+      id: 'minishlab/blink-code-16M',
+      name: 'Blink Code 16M',
       lang: 'Code',
       params: '16M',
-      description: 'Optimized for code retrieval and analysis.',
+      description: 'Flagship code retrieval model based on CodeRankEmbed.',
+      dimension: 256,
+    ),
+    // --- Blink INT8 (4x smaller) ---
+    RecommendedModel(
+      id: 'minishlab/blink-8M-int8',
+      name: 'Blink 8M (INT8)',
+      lang: 'English',
+      params: '7.7M',
+      description: 'Pre-quantized int8 Blink 8M (~7.4 MB, 4x smaller).',
+      dimension: 256,
+      isQuantized: true,
     ),
     RecommendedModel(
-      id: 'minishlab/potion-multilingual-128M',
-      name: 'Potion Multilingual 128M',
-      lang: 'Multilingual (101)',
-      params: '128M',
-      description: 'Best for multi-language tasks.',
+      id: 'minishlab/blink-multilingual-64M-int8',
+      name: 'Blink Multilingual 64M (INT8)',
+      lang: 'Multilingual (100+)',
+      params: '64M',
+      description:
+          'Pre-quantized int8 Blink Multilingual (~61 MB, 4x smaller).',
+      dimension: 256,
+      isQuantized: true,
+    ),
+    RecommendedModel(
+      id: 'minishlab/blink-code-16M-int8',
+      name: 'Blink Code 16M (INT8)',
+      lang: 'Code',
+      params: '16M',
+      description: 'Pre-quantized int8 Blink Code (~16 MB, 4x smaller).',
+      dimension: 256,
+      isQuantized: true,
     ),
   ];
 
   /// Generates a dense vector embedding for the provided [text].
   ///
-  /// - [maxLength]: Maximum number of tokens to keep before truncating.
+  /// - [maxLength]: Maximum number of tokens to keep before truncating. When
+  ///   omitted (`null`), uses the loaded model's configured default
+  ///   ([defaultMaxLength], e.g. `8192` for Blink).
   ///
   /// Returns a [Float32List] representing the text embedding.
-  /// Throws a [Model2VecException] if generation fails or no model is loaded.
-  static Float32List generateEmbedding(String text, {int maxLength = 512}) =>
-      using((arena) {
-        final textPtr = text.toNativeUtf8(allocator: arena).cast<Char>();
-        final outData = arena<Pointer<Float>>();
-        final outDim = arena<Size>();
-        final outError = arena<Pointer<Char>>();
+  /// Throws [ArgumentError] if [maxLength] is non-positive, or a
+  /// [Model2VecException] if generation fails or no model is loaded.
+  static Float32List generateEmbedding(String text, {int? maxLength}) {
+    _validateMaxLength(maxLength);
+    return using((arena) {
+      final textPtr = text.toNativeUtf8(allocator: arena).cast<Char>();
+      final outData = arena<Pointer<Float>>();
+      final outDim = arena<Size>();
+      final outError = arena<Pointer<Char>>();
 
-        _check(
-          native.generate_embedding(
-            textPtr,
-            maxLength,
-            outData,
-            outDim,
-            outError,
-          ),
+      _check(
+        native.generate_embedding(
+          textPtr,
+          maxLength ?? 0,
+          outData,
+          outDim,
           outError,
-        );
+        ),
+        outError,
+      );
 
-        final dim = outDim.value;
-        final dataPtr = outData.value;
-        try {
-          return Float32List.fromList(dataPtr.asTypedList(dim));
-        } finally {
-          native.free_floats(dataPtr, dim);
-        }
-      });
+      final dim = outDim.value;
+      final dataPtr = outData.value;
+      if (dim == 0 || dataPtr == nullptr) {
+        return Float32List(dim);
+      }
+      try {
+        return Float32List.fromList(dataPtr.asTypedList(dim));
+      } finally {
+        native.free_floats(dataPtr, dim);
+      }
+    });
+  }
 
   /// How many texts the native layer processes per internal chunk. This is a
   /// throughput detail with no bearing on the result, so it is not exposed on
@@ -401,14 +455,18 @@ abstract final class Model2Vec {
 
   /// Generates embeddings for multiple [texts] in a single batch call.
   ///
-  /// - [maxLength]: Maximum number of tokens to keep before truncating.
+  /// - [maxLength]: Maximum number of tokens to keep before truncating. When
+  ///   omitted (`null`), uses the loaded model's configured default
+  ///   ([defaultMaxLength]).
   ///
   /// Returns a list of [Float32List], one per input text.
-  /// Throws a [Model2VecException] if generation fails.
+  /// Throws [ArgumentError] if [maxLength] is non-positive, or a
+  /// [Model2VecException] if generation fails.
   static List<Float32List> generateBatchEmbeddings(
     List<String> texts, {
-    int maxLength = 512,
+    int? maxLength,
   }) {
+    _validateMaxLength(maxLength);
     if (texts.isEmpty) {
       return [];
     }
@@ -429,7 +487,7 @@ abstract final class Model2Vec {
         native.generate_batch_embeddings_advanced(
           textPointers,
           count,
-          maxLength,
+          maxLength ?? 0,
           _ffiBatchSize,
           outData,
           outDim,
@@ -442,6 +500,9 @@ abstract final class Model2Vec {
       final dim = outDim.value;
       final resultCount = outCount.value;
       final dataPtr = outData.value;
+      if (resultCount == 0 || dim == 0 || dataPtr == nullptr) {
+        return List.generate(resultCount, (_) => Float32List(dim));
+      }
       try {
         final flatData = dataPtr.asTypedList(resultCount * dim);
         final results = <Float32List>[];
@@ -461,7 +522,7 @@ abstract final class Model2Vec {
   /// Generates an embedding vector asynchronously in a background Isolate.
   static Future<Float32List> generateEmbeddingAsync(
     String text, {
-    int maxLength = 512,
+    int? maxLength,
   }) => Isolate.run(
     () => Model2Vec.generateEmbedding(text, maxLength: maxLength),
   );
@@ -469,7 +530,7 @@ abstract final class Model2Vec {
   /// Generates batch embeddings asynchronously in a background Isolate.
   static Future<List<Float32List>> generateBatchEmbeddingsAsync(
     List<String> texts, {
-    int maxLength = 512,
+    int? maxLength,
   }) => Isolate.run(
     () => Model2Vec.generateBatchEmbeddings(texts, maxLength: maxLength),
   );
@@ -485,9 +546,10 @@ abstract final class Model2Vec {
   static Stream<Float32List> generateEmbeddingStream(
     Stream<String> texts, {
     int batchSize = 1024,
-    int maxLength = 512,
+    int? maxLength,
     bool useIsolate = true,
   }) async* {
+    _validateMaxLength(maxLength);
     final batches = batched(texts, batchSize);
 
     if (!useIsolate) {
@@ -511,6 +573,12 @@ abstract final class Model2Vec {
       }
     } finally {
       await worker?.close();
+    }
+  }
+
+  static void _validateMaxLength(int? maxLength) {
+    if (maxLength != null && maxLength <= 0) {
+      throw ArgumentError.value(maxLength, 'maxLength', 'must be positive');
     }
   }
 

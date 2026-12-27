@@ -31,9 +31,9 @@ Future<void> main() async {
   try {
     stdout.writeln('=== Model2Vec RAG example ===\n');
 
-    // 1. Load an embedding model. For real retrieval, potion-retrieval-32M is
-    //    purpose-built; potion-base-8M is a lighter, still-capable choice.
-    Model2Vec.loadModel('minishlab/potion-base-8M');
+    // 1. Load an embedding model. blink-8M-int8 is compact (~7.4 MB) and fast;
+    //    pair with SparseModel2Vec ('minishlab/shimmer') for hybrid retrieval.
+    Model2Vec.loadModel('minishlab/blink-8M-int8');
 
     // 2. Chunk each article and index the passages. We store the passage text
     //    as the entry's payload, so a hit carries its document directly — no

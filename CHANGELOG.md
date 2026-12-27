@@ -1,4 +1,50 @@
 <!-- markdownlint-disable-file MD025 -->
+# 3.0.0
+
+Transitions `model2vec` exclusively to MinishLab's **Blink** (dense) and
+**Shimmer** (sparse) models, removes legacy first-generation Potion support, and
+replaces the heavy `tokenizers` + C `onig_sys` dependency tree with a pure-Rust,
+zero-copy `mmap` engine (`FastWordPiece`).
+
+- **Breaking changes**:
+  - Removed legacy Potion model support (`weights`/`mapping` tensors, `float16`
+    embedding tables, `config_sentence_transformers.json`, `0_StaticEmbedding/`
+    layout, and Unigram/BPE tokenizers). Legacy inputs now fail with a clear
+    `initFromBytesFailed` / `modelLoadFailed` error directing callers to Blink
+    or Shimmer models.
+  - `ModelFamily` now contains only `blink` (new default) and `shimmer`.
+  - `Model2Vec.recommendedModels` lists only the 6 Blink models (`blink-8M`,
+    `blink-multilingual-64M`, `blink-code-16M`, and their `-int8` variants).
+- **Performance & memory optimizations**:
+  - **Zero-copy `mmap` (`Backing<T>`)** for dense `F32` / `I8` tables and sparse
+    `I32` / `F32` CSR arrays (0 MB private heap copy for model weights; OS
+    demand-pages only accessed token rows).
+  - **Pure-Rust `FastWordPiece` tokenizer** with streaming zero-`HashMap` JSON
+    vocabulary parsing, double-array byte trie, L1-resident short-piece hash
+    table, flat reverse lookup table for `tokenize()`, and lazily initialized
+    BMP Unicode tables. Eliminates `tokenizers`, `onig_sys` (C), `esaxx-rs`
+    (C++), and `half` from the native build.
+  - **Streaming `quantizeInt8`** directly over `mmap` without allocating an
+    intermediate `Vec<f32>`.
+  - **Thread-local scratch token-ID buffers** on single and parallel batch
+    encoding.
+  - **Fast-path local Hugging Face cache check** before constructing
+    `ApiBuilder` / TLS on warm-cache loads.
+- **Native INT8, Shimmer & HF auth**:
+  - `Dtype::I8` models (`blink-*-int8`) stay `i8` in memory and pool with
+    overflow-safe `i32` accumulation.
+  - Added `quantizeInt8: true`, `Model2Vec.isQuantized`,
+    `Model2Vec.defaultMaxLength`, nullable `maxLength` (driven by
+    `config.json`), and optional `ModelInfo` / `RecommendedModel` metadata.
+  - Added `SparseModel2Vec` (independent native slot for hybrid dense + sparse
+    RAG), `SparseModelInfo`, `SparseVector`, and `SparseIndex`.
+    `SparseModel2Vec.recommendedModels` lists `minishlab/shimmer` and
+    `minishlab/shimmer-multilingual`.
+  - Hugging Face downloads honor `HF_TOKEN` ahead of
+    `~/.cache/huggingface/token`, retry unauthenticated once when an ambient
+    token returns `HTTP 401` on a public repo, and preserve the full error chain
+    (`{e:#}`).
+
 # 2.0.4
 
 Lets dependents move to `code_assets` 2. No code changed; the build hook works

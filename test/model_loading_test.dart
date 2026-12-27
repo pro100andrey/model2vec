@@ -214,26 +214,32 @@ void main() {
     test('reports dimension, vocab, normalization and median token length', () {
       final info = Model2Vec.modelInfo;
       expect(info.dimension, testModelDim);
-      expect(info.vocabularySize, greaterThan(testModelVocabMin));
+      expect(info.vocabularySize, testModelVocabSize);
       expect(info.isNormalized, isTrue);
+      expect(info.isQuantized, isTrue);
+      expect(info.maxLength, testModelMaxLength);
       expect(info.medianTokenLength, isPositive);
     });
 
-    test('the four metadata getters agree with modelInfo', () {
+    test('the metadata getters agree with modelInfo', () {
       expect(Model2Vec.embeddingDimension, testModelDim);
-      expect(Model2Vec.vocabularySize, greaterThan(testModelVocabMin));
+      expect(Model2Vec.vocabularySize, testModelVocabSize);
       expect(Model2Vec.isNormalized, isTrue);
+      expect(Model2Vec.isQuantized, isTrue);
+      expect(Model2Vec.defaultMaxLength, testModelMaxLength);
       expect(Model2Vec.medianTokenLength, isPositive);
     });
   });
 
   group('model switching', () {
-    test('switches between the 2M and 8M models', () {
-      Model2Vec.loadModel(largeModelId);
-      expect(Model2Vec.embeddingDimension, largeModelDim);
+    test('switches between blink-8M-int8 and blink-8M', () {
+      Model2Vec.loadModel(floatModelId);
+      expect(Model2Vec.embeddingDimension, floatModelDim);
+      expect(Model2Vec.isQuantized, isFalse);
 
       Model2Vec.loadModel(testModelId);
       expect(Model2Vec.embeddingDimension, testModelDim);
+      expect(Model2Vec.isQuantized, isTrue);
     });
   });
 }
