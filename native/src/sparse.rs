@@ -3,12 +3,17 @@ use memmap2::Mmap;
 use rayon::prelude::*;
 use safetensors::{tensor::Dtype, SafeTensors};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::model::{self, Backing};
 use crate::tokenizer::FastWordPiece;
+
+thread_local! {
+    static SPARSE_SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch::empty()) };
+}
 
 /// The pool exponent of a sparse model whose `config.json` does not set one.
 pub const DEFAULT_POOL_EXPONENT: f64 = 0.7;
@@ -102,20 +107,51 @@ struct ColumnSums {
     sums: Vec<f32>,
     words: Vec<u64>,
     blocks: Vec<u64>,
+    dirty: bool,
 }
 
 impl ColumnSums {
+    const fn empty() -> Self {
+        Self {
+            sums: Vec::new(),
+            words: Vec::new(),
+            blocks: Vec::new(),
+            dirty: false,
+        }
+    }
+
+    #[cfg(test)]
     fn new(dim: usize) -> Self {
         let words = dim.div_ceil(64);
         Self {
             sums: vec![0.0; dim],
             words: vec![0; words],
             blocks: vec![0; words.div_ceil(64)],
+            dirty: false,
+        }
+    }
+
+    fn prepare(&mut self, dim: usize) {
+        if self.sums.len() != dim {
+            let words = dim.div_ceil(64);
+            self.sums.clear();
+            self.sums.resize(dim, 0.0);
+            self.words.clear();
+            self.words.resize(words, 0);
+            self.blocks.clear();
+            self.blocks.resize(words.div_ceil(64), 0);
+            self.dirty = false;
+        } else if self.dirty {
+            self.sums.fill(0.0);
+            self.words.fill(0);
+            self.blocks.fill(0);
+            self.dirty = false;
         }
     }
 
     #[inline]
     fn add(&mut self, column: usize, value: f32) {
+        self.dirty = true;
         self.sums[column] += value;
         self.words[column >> 6] |= 1 << (column & 63);
         self.blocks[column >> 12] |= 1 << ((column >> 6) & 63);
@@ -135,6 +171,7 @@ impl ColumnSums {
                 }
             }
         }
+        self.dirty = false;
     }
 }
 
@@ -145,19 +182,20 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(dim: usize) -> Self {
+    const fn empty() -> Self {
         Self {
             tokens: Vec::new(),
             counts: Vec::new(),
-            sums: ColumnSums::new(dim),
+            sums: ColumnSums::empty(),
         }
     }
 
-    fn for_query() -> Self {
-        Self {
-            tokens: Vec::new(),
-            counts: Vec::new(),
-            sums: ColumnSums::new(0),
+    fn shrink_if_large(&mut self) {
+        if self.tokens.capacity() > 16_384 {
+            self.tokens.shrink_to(16_384);
+        }
+        if self.counts.capacity() > 16_384 {
+            self.counts.shrink_to(16_384);
         }
     }
 }
@@ -169,17 +207,25 @@ impl SparseStaticModel {
         cache_dir: Option<&Path>,
         subfolder: Option<&str>,
     ) -> Result<Self> {
-        model::begin_load();
-        let files = model::resolve_model_files(repo_or_path, token, cache_dir, subfolder)?;
-        model::set_phase(model::PHASE_PARSING);
+        let guard = model::SPARSE_LOAD.start_guard();
+        let files = model::resolve_model_files(
+            repo_or_path,
+            token,
+            cache_dir,
+            subfolder,
+            &model::SPARSE_LOAD,
+        )?;
+        model::SPARSE_LOAD.set_phase(model::PHASE_PARSING);
         let tokenizer_bytes = fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
         let config_bytes = fs::read(&files.config).context("failed to read config.json")?;
         let model_file = fs::File::open(&files.model).context("failed to open model.safetensors")?;
-        // SAFETY: read-only mapping kept alive inside `Backing::Mmap`.
-        let mmap = Arc::new(unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?);
+        // SAFETY: `model.safetensors` is treated as immutable on disk for the
+        // lifetime of the read-only mapping stored in `Arc<Mmap>`.
+        let mmap =
+            Arc::new(unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?);
         let loaded =
             Self::from_bytes_inner(&tokenizer_bytes, &mmap[..], &config_bytes, Some(&mmap))?;
-        model::set_phase(model::PHASE_DONE);
+        guard.complete();
         Ok(loaded)
     }
 
@@ -358,13 +404,11 @@ impl SparseStaticModel {
             .map(|max_tok| model::truncate_str(text, max_tok, self.median_token_length))
             .unwrap_or(text);
         self.tokenizer.encode_ids_into(truncated, tokens);
-        if let Some(max_tok) = max_length {
-            if tokens.len() > max_tok {
-                tokens.truncate(max_tok);
-            }
-        }
         if let Some(unk) = self.unk_token_id {
             tokens.retain(|&id| id as usize != unk);
+        }
+        if let Some(max_tok) = max_length {
+            tokens.truncate(max_tok);
         }
         tokens.sort_unstable();
         for run in tokens.chunk_by(|a, b| a == b) {
@@ -380,7 +424,7 @@ impl SparseStaticModel {
         scratch: &mut Scratch,
         out_indices: &mut Vec<u32>,
         out_data: &mut Vec<f32>,
-    ) {
+    ) -> Result<()> {
         self.count_tokens(text, max_length, &mut scratch.tokens, &mut scratch.counts);
         for &(id, count) in &scratch.counts {
             let own = self.diagonal[id as usize];
@@ -390,11 +434,15 @@ impl SparseStaticModel {
                 0.0
             };
             let value = (count as f32).sqrt() * weight;
+            if !value.is_finite() {
+                bail!("sparse query weight overflowed 32-bit float");
+            }
             if value > 0.0 {
                 out_indices.push(id);
                 out_data.push(value);
             }
         }
+        Ok(())
     }
 
     fn encode_document_into(
@@ -405,7 +453,7 @@ impl SparseStaticModel {
         scratch: &mut Scratch,
         out_indices: &mut Vec<u32>,
         out_data: &mut Vec<f32>,
-    ) {
+    ) -> Result<()> {
         self.count_tokens(text, max_length, &mut scratch.tokens, &mut scratch.counts);
         let mut length = 0.0_f32;
         for &(id, count) in &scratch.counts {
@@ -413,23 +461,34 @@ impl SparseStaticModel {
             let id = id as usize;
             length += count * self.diagonal[id];
             for k in self.indptr[id]..self.indptr[id + 1] {
-                scratch.sums.add(self.indices[k] as usize, count * self.data[k]);
+                scratch
+                    .sums
+                    .add(self.indices[k] as usize, count * self.data[k]);
             }
         }
         let length_norm = length.max(1.0).powf(params.neg_length_exponent);
+        let mut overflow = false;
         scratch.sums.drain(|column, sum| {
             if sum <= 0.0 {
                 return;
             }
             let weight = sum.powf(params.pool_exponent) * length_norm;
-            if weight > 0.0 {
+            if weight.is_nan() {
+                overflow = true;
+            } else if weight > 0.0 {
                 let value = params.saturation / (1.0 + params.k1 / weight);
-                if value > 0.0 {
+                if !value.is_finite() {
+                    overflow = true;
+                } else if value > 0.0 {
                     out_indices.push(column);
                     out_data.push(value);
                 }
             }
         });
+        if overflow {
+            bail!("sparse document weight overflowed 32-bit float");
+        }
+        Ok(())
     }
 
     pub fn encode_query(
@@ -446,34 +505,61 @@ impl SparseStaticModel {
             return Ok(empty_rows());
         }
         if sentences.len() == 1 {
-            let mut scratch = Scratch::for_query();
-            let mut indices = Vec::new();
-            let mut data = Vec::new();
-            self.encode_query_into(&sentences[0], max_length, nc, &mut scratch, &mut indices, &mut data);
-            let nnz = u32::try_from(indices.len()).context("sparse query nnz exceeds u32::MAX")?;
-            return Ok(SparseRows {
-                indptr: vec![0, nnz],
-                indices,
-                data,
+            return SPARSE_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let mut indices = Vec::new();
+                let mut data = Vec::new();
+                let res = self.encode_query_into(
+                    &sentences[0],
+                    max_length,
+                    nc,
+                    &mut scratch,
+                    &mut indices,
+                    &mut data,
+                );
+                scratch.shrink_if_large();
+                res?;
+                let nnz =
+                    u32::try_from(indices.len()).context("sparse query nnz exceeds u32::MAX")?;
+                Ok(SparseRows {
+                    indptr: vec![0, nnz],
+                    indices,
+                    data,
+                })
             });
         }
 
-        let parts: Vec<SparseChunkPart> = sentences
-            .chunks(SPARSE_CHUNK)
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map_init(Scratch::for_query, |scratch, chunk| {
-                let mut indices = Vec::new();
-                let mut data = Vec::new();
-                let mut lengths = Vec::with_capacity(chunk.len());
-                for text in chunk {
-                    let before = indices.len();
-                    self.encode_query_into(text, max_length, nc, scratch, &mut indices, &mut data);
-                    lengths.push(indices.len() - before);
-                }
-                (indices, data, lengths)
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_size = sentences.len().div_ceil(threads).clamp(4, SPARSE_CHUNK);
+        let parts = sentences
+            .par_chunks(chunk_size)
+            .map(|chunk| -> Result<SparseChunkPart> {
+                SPARSE_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    let mut indices = Vec::new();
+                    let mut data = Vec::new();
+                    let mut lengths = Vec::with_capacity(chunk.len());
+                    for text in chunk {
+                        let before = indices.len();
+                        let res = self.encode_query_into(
+                            text,
+                            max_length,
+                            nc,
+                            &mut scratch,
+                            &mut indices,
+                            &mut data,
+                        );
+                        if let Err(err) = res {
+                            scratch.shrink_if_large();
+                            return Err(err);
+                        }
+                        lengths.push(indices.len() - before);
+                    }
+                    scratch.shrink_if_large();
+                    Ok((indices, data, lengths))
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         stitch_rows(parts, sentences.len())
     }
 
@@ -495,52 +581,63 @@ impl SparseStaticModel {
         }
         let dim = self.dim();
         if sentences.len() == 1 {
-            let mut scratch = Scratch::new(dim);
-            let mut indices = Vec::new();
-            let mut data = Vec::new();
-            self.encode_document_into(
-                &sentences[0],
-                max_length,
-                &params,
-                &mut scratch,
-                &mut indices,
-                &mut data,
-            );
-            let nnz =
-                u32::try_from(indices.len()).context("sparse document nnz exceeds u32::MAX")?;
-            return Ok(SparseRows {
-                indptr: vec![0, nnz],
-                indices,
-                data,
+            return SPARSE_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                scratch.sums.prepare(dim);
+                let mut indices = Vec::new();
+                let mut data = Vec::new();
+                let res = self.encode_document_into(
+                    &sentences[0],
+                    max_length,
+                    &params,
+                    &mut scratch,
+                    &mut indices,
+                    &mut data,
+                );
+                scratch.shrink_if_large();
+                res?;
+                let nnz =
+                    u32::try_from(indices.len()).context("sparse document nnz exceeds u32::MAX")?;
+                Ok(SparseRows {
+                    indptr: vec![0, nnz],
+                    indices,
+                    data,
+                })
             });
         }
 
-        let parts: Vec<SparseChunkPart> = sentences
-            .chunks(SPARSE_CHUNK)
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map_init(
-                || Scratch::new(dim),
-                |scratch, chunk| {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_size = sentences.len().div_ceil(threads).clamp(4, SPARSE_CHUNK);
+        let parts = sentences
+            .par_chunks(chunk_size)
+            .map(|chunk| -> Result<SparseChunkPart> {
+                SPARSE_SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    scratch.sums.prepare(dim);
                     let mut indices = Vec::new();
                     let mut data = Vec::new();
                     let mut lengths = Vec::with_capacity(chunk.len());
                     for text in chunk {
                         let before = indices.len();
-                        self.encode_document_into(
+                        let res = self.encode_document_into(
                             text,
                             max_length,
                             &params,
-                            scratch,
+                            &mut scratch,
                             &mut indices,
                             &mut data,
                         );
+                        if let Err(err) = res {
+                            scratch.shrink_if_large();
+                            return Err(err);
+                        }
                         lengths.push(indices.len() - before);
                     }
-                    (indices, data, lengths)
-                },
-            )
-            .collect();
+                    scratch.shrink_if_large();
+                    Ok((indices, data, lengths))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         stitch_rows(parts, sentences.len())
     }
 }
@@ -777,6 +874,7 @@ mod tests {
         let m = SparseStaticModel::from_pretrained(&dir, None, None, None).unwrap();
         assert!(matches!(m.indices, Backing::Mmap { .. }));
         assert!(matches!(m.data, Backing::Mmap { .. }));
+        drop(m);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -803,5 +901,58 @@ mod tests {
         let err = SparseStaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &dense, cfg)
             .unwrap_err();
         assert!(err.to_string().contains("dense Model2Vec"), "{err}");
+    }
+
+    #[test]
+    fn count_tokens_truncates_after_unk_removal() {
+        let m = sparse_fixture();
+        let rows = m
+            .encode_query(&["zzz hello world".to_string()], Some(1), None)
+            .unwrap();
+        assert_eq!(rows.indices, vec![1]);
+    }
+
+    #[test]
+    fn rejects_query_weight_float_overflow() {
+        let m = sparse_fixture();
+        // `hello` diagonal is 2.0; 2.0^200 overflows f32 to +Infinity.
+        let err = m
+            .encode_query(&["hello".to_string()], None, Some(200.0))
+            .unwrap_err();
+        assert!(err.to_string().contains("overflowed"), "{err}");
+    }
+
+    #[test]
+    fn multi_chunk_batch_matches_single_encoding() {
+        let m = sparse_fixture();
+        let texts: Vec<String> = (0..150)
+            .map(|i| match i % 3 {
+                0 => "hello world".to_string(),
+                1 => "".to_string(),
+                _ => "hello hello world".to_string(),
+            })
+            .collect();
+
+        let q_batch = m.encode_query(&texts, Some(64), None).unwrap();
+        let d_batch = m
+            .encode_document(&texts, Some(64), None, None, None)
+            .unwrap();
+        assert_eq!(q_batch.indptr.len(), texts.len() + 1);
+        assert_eq!(d_batch.indptr.len(), texts.len() + 1);
+
+        for (i, text) in texts.iter().enumerate() {
+            let qs = m
+                .encode_query(std::slice::from_ref(text), Some(64), None)
+                .unwrap();
+            let ds = m
+                .encode_document(std::slice::from_ref(text), Some(64), None, None, None)
+                .unwrap();
+            let (q0, q1) = (q_batch.indptr[i] as usize, q_batch.indptr[i + 1] as usize);
+            let (d0, d1) = (d_batch.indptr[i] as usize, d_batch.indptr[i + 1] as usize);
+            assert_eq!(&q_batch.indices[q0..q1], &qs.indices[..]);
+            assert_eq!(&q_batch.data[q0..q1], &qs.data[..]);
+            assert_eq!(&d_batch.indices[d0..d1], &ds.indices[..]);
+            assert_eq!(&d_batch.data[d0..d1], &ds.data[..]);
+        }
     }
 }

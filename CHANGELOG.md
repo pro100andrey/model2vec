@@ -15,6 +15,15 @@ zero-copy `mmap` engine (`FastWordPiece`).
   - `ModelFamily` now contains only `blink` (new default) and `shimmer`.
   - `Model2Vec.recommendedModels` lists only the 6 Blink models (`blink-8M`,
     `blink-multilingual-64M`, `blink-code-16M`, and their `-int8` variants).
+  - `maxLength` changed from `int maxLength = 512` to `int? maxLength`
+    (defaulting to the active model's `config.json`, e.g. `8192` on Blink and
+    `2048` on Shimmer).
+  - Updated C FFI signatures in `native/model2vec.h` (`init_embedder_advanced`
+    and `init_embedder_from_bytes` take `quantize_int8`,
+    `init_embedder_from_bytes` takes `normalize`,
+    `generate_batch_embeddings_advanced` drops unused `batch_size`,
+    `encode_sparse_*` return `out_dim` atomically, plus `get_model_info` and
+    `get_sparse_load_progress` / `reset_sparse_load_progress`).
 - **Performance & memory optimizations**:
   - **Zero-copy `mmap` (`Backing<T>`)** for dense `F32` / `I8` tables and sparse
     `I32` / `F32` CSR arrays (0 MB private heap copy for model weights; OS

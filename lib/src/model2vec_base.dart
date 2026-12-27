@@ -8,6 +8,7 @@ import 'package:ffi/ffi.dart';
 import 'batcher.dart';
 import 'embedding_worker.dart';
 import 'exception.dart';
+import 'ffi_utils.dart';
 import 'load_progress.dart';
 import 'model2vec_bindings.g.dart' as native;
 import 'model_info.dart';
@@ -63,25 +64,49 @@ abstract final class Model2Vec {
   /// Throws a [Model2VecException] if no model has been initialized yet.
   static int get medianTokenLength => _readInt(native.get_median_token_length);
 
-  /// Reads the current model's metadata into a [ModelInfo].
+  /// Reads the current model's metadata into a [ModelInfo] atomically in a
+  /// single native call.
   ///
-  /// Reflects the model loaded at call time; do not switch or unload the model
-  /// concurrently. Throws a [Model2VecException] if no model is loaded.
-  static ModelInfo get modelInfo => ModelInfo(
-    dimension: embeddingDimension,
-    vocabularySize: vocabularySize,
-    isNormalized: isNormalized,
-    medianTokenLength: medianTokenLength,
-    isQuantized: isQuantized,
-    maxLength: defaultMaxLength,
-  );
+  /// Throws a [Model2VecException] if no model is loaded.
+  static ModelInfo get modelInfo => using((arena) {
+    final outDim = arena<Int>();
+    final outVocab = arena<Int>();
+    final outNormalized = arena<Int>();
+    final outQuantized = arena<Int>();
+    final outMaxLength = arena<Int>();
+    final outMedian = arena<Int>();
+    final outError = arena<Pointer<Char>>();
+
+    checkNative(
+      native.get_model_info(
+        outDim,
+        outVocab,
+        outNormalized,
+        outQuantized,
+        outMaxLength,
+        outMedian,
+        outError,
+      ),
+      outError,
+    );
+
+    final maxLen = outMaxLength.value;
+    return ModelInfo(
+      dimension: outDim.value,
+      vocabularySize: outVocab.value,
+      isNormalized: outNormalized.value == 1,
+      medianTokenLength: outMedian.value,
+      isQuantized: outQuantized.value == 1,
+      maxLength: maxLen < 0 ? null : maxLen,
+    );
+  });
 
   static int _readInt(
     int Function(Pointer<Int>, Pointer<Pointer<Char>>) fn,
   ) => using((arena) {
     final outValue = arena<Int>();
     final outError = arena<Pointer<Char>>();
-    _check(fn(outValue, outError), outError);
+    checkNative(fn(outValue, outError), outError);
     return outValue.value;
   });
 
@@ -93,7 +118,7 @@ abstract final class Model2Vec {
     final outJson = arena<Pointer<Char>>();
     final outError = arena<Pointer<Char>>();
 
-    _check(native.tokenize(textPtr, outJson, outError), outError);
+    checkNative(native.tokenize(textPtr, outJson, outError), outError);
 
     final jsonPtr = outJson.value;
     try {
@@ -114,6 +139,10 @@ abstract final class Model2Vec {
   /// Set [quantizeInt8] to `true` to quantize floating-point weights to int8 on
   /// load (~4x smaller in memory with near-identical output). Models that are
   /// already int8 are kept as-is.
+  ///
+  /// `model.safetensors` remains memory-mapped until [unloadModel] or another
+  /// load replaces it (on Windows, unload before deleting or overwriting a
+  /// local model directory).
   ///
   /// This is synchronous and blocks the calling isolate for the whole load,
   /// including the first download. Use [loadModelAsync] to load off-thread.
@@ -149,7 +178,7 @@ abstract final class Model2Vec {
     final normInt = normalize == null ? -1 : (normalize ? 1 : 0);
     final outError = arena<Pointer<Char>>();
 
-    _check(
+    checkNative(
       native.init_embedder_advanced(
         pathPtr,
         tokenPtr,
@@ -168,11 +197,13 @@ abstract final class Model2Vec {
   /// - [tokenizerBytes]: Content of `tokenizer.json`.
   /// - [modelBytes]: Content of `model.safetensors`.
   /// - [configBytes]: Content of `config.json`.
+  /// - [normalize]: Optional override for output L2 normalization.
   /// - [quantizeInt8]: Whether to quantize float weights to int8 on load.
   static void loadModelFromBytes({
     required Uint8List tokenizerBytes,
     required Uint8List modelBytes,
     required Uint8List configBytes,
+    bool? normalize,
     bool quantizeInt8 = false,
   }) => using((arena) {
     final tPtr = arena<Uint8>(tokenizerBytes.length);
@@ -183,8 +214,9 @@ abstract final class Model2Vec {
     mPtr.asTypedList(modelBytes.length).setAll(0, modelBytes);
     cPtr.asTypedList(configBytes.length).setAll(0, configBytes);
 
+    final normInt = normalize == null ? -1 : (normalize ? 1 : 0);
     final outError = arena<Pointer<Char>>();
-    _check(
+    checkNative(
       native.init_embedder_from_bytes(
         tPtr.cast<UnsignedChar>(),
         tokenizerBytes.length,
@@ -192,6 +224,7 @@ abstract final class Model2Vec {
         modelBytes.length,
         cPtr.cast<UnsignedChar>(),
         configBytes.length,
+        normInt,
         quantizeInt8 ? 1 : 0,
         outError,
       ),
@@ -291,7 +324,7 @@ abstract final class Model2Vec {
     );
 
     while (!finished) {
-      yield _readLoadProgress(terminal: false);
+      yield readLoadProgress(native.get_load_progress, terminal: false);
       // Wake on whichever comes first: the next poll tick or load completion.
       await Future.any<void>([Future<void>.delayed(pollInterval), done]);
     }
@@ -300,38 +333,8 @@ abstract final class Model2Vec {
     await load;
 
     // Terminal event: the model is loaded and ready.
-    yield _readLoadProgress(terminal: true);
+    yield readLoadProgress(native.get_load_progress, terminal: true);
   }
-
-  /// Reads a [LoadProgress] snapshot from native load state. While polling
-  /// ([terminal] false) a native `done` is clamped to [LoadPhase.parsing] so
-  /// the only [LoadPhase.done] a consumer observes is the terminal event
-  /// emitted once the load future has actually completed.
-  static LoadProgress _readLoadProgress({required bool terminal}) =>
-      using((arena) {
-        final outPhase = arena<Int>();
-        final outDownloaded = arena<Size>();
-        final outTotal = arena<Size>();
-        native.get_load_progress(outPhase, outDownloaded, outTotal);
-
-        var phase = _loadPhaseFromCode(outPhase.value);
-        if (!terminal && phase == LoadPhase.done) {
-          phase = LoadPhase.parsing;
-        }
-        return LoadProgress(
-          phase: phase,
-          bytesDownloaded: outDownloaded.value,
-          totalBytes: outTotal.value,
-        );
-      });
-
-  /// Maps a native load-phase code (see `native/model2vec.h`) to a [LoadPhase].
-  static LoadPhase _loadPhaseFromCode(int code) => switch (code) {
-    2 => LoadPhase.downloading,
-    3 => LoadPhase.parsing,
-    4 => LoadPhase.done,
-    _ => LoadPhase.resolving, // 0 idle, 1 resolving
-  };
 
   /// Unloads the active dense model and frees its native memory.
   ///
@@ -339,7 +342,7 @@ abstract final class Model2Vec {
   /// `false` and the metadata getters throw until a model is re-initialized.
   static void unloadModel() => using((arena) {
     final outError = arena<Pointer<Char>>();
-    _check(native.free_embedder(outError), outError);
+    checkNative(native.free_embedder(outError), outError);
   });
 
   /// Officially recommended dense static embedding models (Blink).
@@ -417,14 +420,14 @@ abstract final class Model2Vec {
   /// Throws [ArgumentError] if [maxLength] is non-positive, or a
   /// [Model2VecException] if generation fails or no model is loaded.
   static Float32List generateEmbedding(String text, {int? maxLength}) {
-    _validateMaxLength(maxLength);
+    validateMaxLength(maxLength);
     return using((arena) {
       final textPtr = text.toNativeUtf8(allocator: arena).cast<Char>();
       final outData = arena<Pointer<Float>>();
       final outDim = arena<Size>();
       final outError = arena<Pointer<Char>>();
 
-      _check(
+      checkNative(
         native.generate_embedding(
           textPtr,
           maxLength ?? 0,
@@ -448,11 +451,6 @@ abstract final class Model2Vec {
     });
   }
 
-  /// How many texts the native layer processes per internal chunk. This is a
-  /// throughput detail with no bearing on the result, so it is not exposed on
-  /// [generateBatchEmbeddings].
-  static const _ffiBatchSize = 1024;
-
   /// Generates embeddings for multiple [texts] in a single batch call.
   ///
   /// - [maxLength]: Maximum number of tokens to keep before truncating. When
@@ -466,7 +464,7 @@ abstract final class Model2Vec {
     List<String> texts, {
     int? maxLength,
   }) {
-    _validateMaxLength(maxLength);
+    validateMaxLength(maxLength);
     if (texts.isEmpty) {
       return [];
     }
@@ -483,12 +481,11 @@ abstract final class Model2Vec {
       final outCount = arena<Size>();
       final outError = arena<Pointer<Char>>();
 
-      _check(
+      checkNative(
         native.generate_batch_embeddings_advanced(
           textPointers,
           count,
           maxLength ?? 0,
-          _ffiBatchSize,
           outData,
           outDim,
           outCount,
@@ -549,7 +546,7 @@ abstract final class Model2Vec {
     int? maxLength,
     bool useIsolate = true,
   }) async* {
-    _validateMaxLength(maxLength);
+    validateMaxLength(maxLength);
     final batches = batched(texts, batchSize);
 
     if (!useIsolate) {
@@ -573,36 +570,6 @@ abstract final class Model2Vec {
       }
     } finally {
       await worker?.close();
-    }
-  }
-
-  static void _validateMaxLength(int? maxLength) {
-    if (maxLength != null && maxLength <= 0) {
-      throw ArgumentError.value(maxLength, 'maxLength', 'must be positive');
-    }
-  }
-
-  /// Throws a typed [Model2VecException] when [code] is a native failure
-  /// (non-zero), reading and freeing the message written to [outError].
-  static void _check(int code, Pointer<Pointer<Char>> outError) {
-    if (code != 0) {
-      throw _nativeException(code, outError.value);
-    }
-  }
-
-  /// Reads the native error message at [errPtr] (freeing it) and builds a
-  /// typed [Model2VecException] for the given native [code].
-  static Model2VecException _nativeException(int code, Pointer<Char> errPtr) {
-    if (errPtr == nullptr) {
-      return Model2VecException.fromNative(code, 'native error (code $code)');
-    }
-    try {
-      return Model2VecException.fromNative(
-        code,
-        errPtr.cast<Utf8>().toDartString(),
-      );
-    } finally {
-      native.free_string(errPtr);
     }
   }
 }

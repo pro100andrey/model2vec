@@ -15,7 +15,7 @@ with no server, no Python, and no network after the model is cached.
 - **Fast & local** — embeddings in microseconds; fully offline once a model is cached; pure-Rust `FastWordPiece` tokenizer and zero-copy `mmap` weights.
 - **Hugging Face models** — load any Blink (dense) or Shimmer (sparse) model by id (auto-download + cache), a local directory, or raw bytes.
 - **Scales** — batch embedding (Rust SIMD), background isolates, a streaming API for millions of rows, and a worker pool across CPU cores.
-- **Built-in retrieval** — an on-device `EmbeddingIndex` (cosine search, int8 quantization, disk persistence) plus vector math (cosine, MMR, pooling, quantization).
+- **Built-in retrieval** — an on-device `EmbeddingIndex` (cosine search, int8 quantization, disk persistence), `SparseModel2Vec` / `SparseIndex` (Shimmer sparse lexical retrieval for hybrid search), plus vector math (cosine, MMR, pooling, quantization).
 - **Native Assets** — the Rust library builds automatically on `pub get`; nothing to link, bundle, or ship.
 
 ## Installation
@@ -50,11 +50,13 @@ void main() {
 > In a Flutter app, use `loadModelAsync` instead so the first download never
 > blocks the UI (see [Loading off the main thread](#loading-off-the-main-thread)).
 
-**Migrating from 1.x?** The instance API is gone: replace
-`Model2Vec.instance.foo(...)` with `Model2Vec.foo(...)`, drop `Model2Vec.boot(...)`
-/ `Model2Vec(lib)` (resolution is automatic), and read
-`Model2Vec.recommendedModels` instead of `getRecommendedModels()`. Full list in the
-[CHANGELOG](CHANGELOG.md).
+**Migrating from 1.x / 2.x?**
+- From 1.x: replace `Model2Vec.instance.foo(...)` with `Model2Vec.foo(...)`, drop
+  `Model2Vec.boot(...)` / `Model2Vec(lib)` (resolution is automatic), and read
+  `Model2Vec.recommendedModels` instead of `getRecommendedModels()`.
+- From 2.x: first-generation models were removed in favor of **Blink** (dense)
+  and **Shimmer** (sparse); `maxLength` is now `int?` (defaulting to
+  `config.json`). Full list in the [CHANGELOG](CHANGELOG.md).
 
 ## Models
 
@@ -77,7 +79,7 @@ catalogs at `Model2Vec.recommendedModels` and
 
 | Model | Params | Vocab | Language | Best for |
 | ----- | ------ | ----- | -------- | -------- |
-| [`shimmer`](https://huggingface.co/minishlab/shimmer) | 76K | 30,000 | English | Tiny (~831 KB) lexical retrieval |
+| [`shimmer`](https://huggingface.co/minishlab/shimmer) | 76K | 30,000 | English | Tiny (~851 KB) lexical retrieval |
 | [`shimmer-multilingual`](https://huggingface.co/minishlab/shimmer-multilingual) | 3.0M | 250,000 | 100+ languages | Multilingual lexical retrieval |
 
 ## Guide
@@ -302,7 +304,7 @@ The native library ships with your app automatically — nothing to link by hand
 
 The Rust library builds automatically through Native Assets (`cargo build` runs when
 you run Dart code). Regenerate the FFI bindings after changing the C API in
-[`native/src/lib.rs`](native/src/lib.rs):
+[`native/model2vec.h`](native/model2vec.h):
 
 ```bash
 dart run ffigen

@@ -13,7 +13,8 @@ void main() {
   // Load the default fixture once before the suite, and restore it after every
   // test. The native model is a single process-global, so tests that unload or
   // switch it must not leak that state to their neighbours; reloading the
-  // (cached) model after each test keeps every test starting from a clean 2M.
+  // (cached) model after each test keeps every test starting from a clean
+  // blink-8M-int8 state.
   setUpAll(() => Model2Vec.loadModel(testModelId));
   tearDown(() => Model2Vec.loadModel(testModelId));
 
@@ -27,7 +28,11 @@ void main() {
   group('loadModelAdvanced', () {
     test('populates a fresh custom cache directory with the model files', () {
       final cacheDir = Directory.systemTemp.createTempSync('m2v_cache_');
-      addTearDown(() => cacheDir.deleteSync(recursive: true));
+      addTearDown(() {
+        // Unload before deleting so Windows releases the mmap file lock.
+        Model2Vec.unloadModel();
+        cacheDir.deleteSync(recursive: true);
+      });
 
       Model2Vec.loadModelAdvanced(
         modelPath: testModelId,
@@ -63,6 +68,14 @@ void main() {
 
       expect(Model2Vec.isInitialized, isTrue);
       expect(Model2Vec.embeddingDimension, testModelDim);
+
+      Model2Vec.loadModelFromBytes(
+        tokenizerBytes: bytes.tokenizer,
+        modelBytes: bytes.model,
+        configBytes: bytes.config,
+        normalize: false,
+      );
+      expect(Model2Vec.isNormalized, isFalse);
     });
 
     test('with garbage bytes throws a typed initFromBytesFailed', () {
@@ -99,7 +112,10 @@ void main() {
 
     test('loadModelAdvancedAsync honors a custom cache directory', () async {
       final cacheDir = Directory.systemTemp.createTempSync('m2v_async_cache_');
-      addTearDown(() => cacheDir.deleteSync(recursive: true));
+      addTearDown(() {
+        Model2Vec.unloadModel();
+        cacheDir.deleteSync(recursive: true);
+      });
 
       await Model2Vec.loadModelAdvancedAsync(
         modelPath: testModelId,
@@ -125,7 +141,10 @@ void main() {
       // A private temp cache guarantees a cache miss, so the weights actually
       // download and the downloading phase is exercised.
       final tmp = Directory.systemTemp.createTempSync('m2v_progress_');
-      addTearDown(() => tmp.deleteSync(recursive: true));
+      addTearDown(() {
+        Model2Vec.unloadModel();
+        tmp.deleteSync(recursive: true);
+      });
 
       final events = <LoadProgress>[];
       await for (final p in Model2Vec.loadModelWithProgress(

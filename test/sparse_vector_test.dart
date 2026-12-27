@@ -127,5 +127,40 @@ void main() {
       final badVersion = Uint8List.fromList(bytes)..[4] = 99;
       expect(() => SparseVector.fromBytes(badVersion), throwsArgumentError);
     });
+
+    test('rejects NaN, Infinity, zero weights, and huge dimension', () {
+      for (final bad in [
+        double.nan,
+        double.infinity,
+        double.negativeInfinity,
+        0.0,
+      ]) {
+        expect(
+          () => SparseVector(
+            dimension: 10,
+            indices: Uint32List.fromList([1]),
+            values: Float32List.fromList([bad]),
+          ),
+          throwsArgumentError,
+        );
+
+        final blob = SparseVector.fromMap(10, {1: 1.0}).toBytes();
+        ByteData.sublistView(blob).setFloat32(17, bad, .little);
+        expect(() => SparseVector.fromBytes(blob), throwsArgumentError);
+      }
+
+      expect(
+        () => SparseVector(
+          dimension: 0x80000000,
+          indices: Uint32List(0),
+          values: Float32List(0),
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => SparseVector.fromMap(0x80000000, {}),
+        throwsArgumentError,
+      );
+    });
   });
 }

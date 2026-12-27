@@ -117,10 +117,11 @@ pub(crate) fn prefix(lo: u64, hi: u64, len: usize) -> (u64, u64) {
     }
 }
 
-/// Drop the first `n` (1..=KEY_BYTES) bytes of the key `(lo, hi)`.
+/// Drop the first `n` (0..=KEY_BYTES) bytes of the key `(lo, hi)`.
 #[inline(always)]
 pub(crate) fn shift_out(lo: u64, hi: u64, n: usize) -> (u64, u64) {
     match n {
+        0 => (lo, hi),
         16.. => (0, 0),
         8.. => (hi >> (8 * (n - 8)), 0),
         _ => ((lo >> (8 * n)) | (hi << (64 - 8 * n)), hi >> (8 * n)),
@@ -229,7 +230,7 @@ mod tests {
     fn shift_out_drops_leading_bytes() {
         let s = b"abcdefghijklmnop";
         let (lo, hi) = (load(s, 0), load(s, 8));
-        for n in 1..=16 {
+        for n in 0..=16 {
             let (l, h) = shift_out(lo, hi, n);
             assert_eq!((l, h), (load(&s[n..], 0), load(&s[n..], 8)), "n = {n}");
         }

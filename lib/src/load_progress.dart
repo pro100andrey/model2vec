@@ -20,7 +20,8 @@ enum LoadPhase {
 }
 
 /// A snapshot of a model load in progress, emitted by
-/// `Model2Vec.loadModelWithProgress`.
+/// `Model2Vec.loadModelWithProgress` or
+/// `SparseModel2Vec.loadModelWithProgress`.
 ///
 /// Byte counts are only populated during [LoadPhase.downloading]; they stay `0`
 /// when the size is unknown, on a cache hit, or for a local path. Use
@@ -47,7 +48,8 @@ final class LoadProgress {
 
   /// Download completion in `[0.0, 1.0]`, or `null` when the total size is not
   /// known — before the download starts, on a cache hit, or for a local path.
-  double? get fraction => totalBytes > 0 ? bytesDownloaded / totalBytes : null;
+  double? get fraction =>
+      totalBytes > 0 ? (bytesDownloaded / totalBytes).clamp(0.0, 1.0) : null;
 
   @override
   String toString() =>

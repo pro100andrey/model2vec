@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:ffi/ffi.dart';
 
 import 'exception.dart';
+import 'ffi_utils.dart';
 import 'load_progress.dart';
 import 'model2vec_bindings.g.dart' as native;
 import 'recommended_model.dart';
@@ -53,7 +54,7 @@ abstract final class SparseModel2Vec {
     final outPoolExp = arena<Double>();
     final outError = arena<Pointer<Char>>();
 
-    _check(
+    checkNative(
       native.get_sparse_info(
         outDim,
         outMaxLength,
@@ -106,6 +107,10 @@ abstract final class SparseModel2Vec {
 
   /// Loads a sparse model from a Hugging Face repo id or a local directory
   /// path, replacing any currently active sparse model.
+  ///
+  /// `model.safetensors` remains memory-mapped until [unloadModel] or another
+  /// load replaces it (on Windows, unload before deleting or overwriting a
+  /// local model directory).
   static void loadModel(String modelPath) =>
       loadModelAdvanced(modelPath: modelPath);
 
@@ -129,7 +134,7 @@ abstract final class SparseModel2Vec {
         : subfolder.toNativeUtf8(allocator: arena).cast<Char>();
     final outError = arena<Pointer<Char>>();
 
-    _check(
+    checkNative(
       native.init_sparse_advanced(
         pathPtr,
         tokenPtr,
@@ -157,7 +162,7 @@ abstract final class SparseModel2Vec {
     cPtr.asTypedList(configBytes.length).setAll(0, configBytes);
 
     final outError = arena<Pointer<Char>>();
-    _check(
+    checkNative(
       native.init_sparse_from_bytes(
         tPtr.cast<UnsignedChar>(),
         tokenizerBytes.length,
@@ -199,7 +204,7 @@ abstract final class SparseModel2Vec {
     String? subfolder,
     Duration pollInterval = const Duration(milliseconds: 100),
   }) async* {
-    native.reset_load_progress();
+    native.reset_sparse_load_progress();
 
     final load = loadModelAdvancedAsync(
       modelPath: modelPath,
@@ -215,18 +220,18 @@ abstract final class SparseModel2Vec {
     );
 
     while (!finished) {
-      yield _readLoadProgress(terminal: false);
+      yield readLoadProgress(native.get_sparse_load_progress, terminal: false);
       await Future.any<void>([Future<void>.delayed(pollInterval), done]);
     }
 
     await load;
-    yield _readLoadProgress(terminal: true);
+    yield readLoadProgress(native.get_sparse_load_progress, terminal: true);
   }
 
   /// Unloads the active sparse model and frees its native memory. Idempotent.
   static void unloadModel() => using((arena) {
     final outError = arena<Pointer<Char>>();
-    _check(native.free_sparse(outError), outError);
+    checkNative(native.free_sparse(outError), outError);
   });
 
   /// Tokenizes [text] using the active sparse model's tokenizer.
@@ -235,7 +240,7 @@ abstract final class SparseModel2Vec {
     final outJson = arena<Pointer<Char>>();
     final outError = arena<Pointer<Char>>();
 
-    _check(native.sparse_tokenize(textPtr, outJson, outError), outError);
+    checkNative(native.sparse_tokenize(textPtr, outJson, outError), outError);
 
     final jsonPtr = outJson.value;
     try {
@@ -269,12 +274,11 @@ abstract final class SparseModel2Vec {
     int? maxLength,
     double? normCoefficient,
   }) {
-    _validateMaxLength(maxLength);
+    validateMaxLength(maxLength);
     if (texts.isEmpty) {
       return [];
     }
 
-    final dim = dimension;
     return using((arena) {
       final count = texts.length;
       final textPointers = arena<Pointer<Char>>(count);
@@ -282,6 +286,7 @@ abstract final class SparseModel2Vec {
         textPointers[i] = texts[i].toNativeUtf8(allocator: arena).cast<Char>();
       }
 
+      final outDim = arena<Size>();
       final outIndptr = arena<Pointer<Uint32>>();
       final outIndptrLen = arena<Size>();
       final outIndices = arena<Pointer<Uint32>>();
@@ -289,12 +294,13 @@ abstract final class SparseModel2Vec {
       final outNnz = arena<Size>();
       final outError = arena<Pointer<Char>>();
 
-      _check(
+      checkNative(
         native.encode_sparse_queries(
           textPointers,
           count,
           maxLength ?? 0,
           normCoefficient ?? double.nan,
+          outDim,
           outIndptr,
           outIndptrLen,
           outIndices,
@@ -306,7 +312,7 @@ abstract final class SparseModel2Vec {
       );
 
       return _unpackSparseRows(
-        dim: dim,
+        dim: outDim.value,
         indptrPtr: outIndptr.value,
         indptrLen: outIndptrLen.value,
         indicesPtr: outIndices.value,
@@ -369,12 +375,11 @@ abstract final class SparseModel2Vec {
     double? lengthExponent,
     double? poolExponent,
   }) {
-    _validateMaxLength(maxLength);
+    validateMaxLength(maxLength);
     if (texts.isEmpty) {
       return [];
     }
 
-    final dim = dimension;
     return using((arena) {
       final count = texts.length;
       final textPointers = arena<Pointer<Char>>(count);
@@ -382,6 +387,7 @@ abstract final class SparseModel2Vec {
         textPointers[i] = texts[i].toNativeUtf8(allocator: arena).cast<Char>();
       }
 
+      final outDim = arena<Size>();
       final outIndptr = arena<Pointer<Uint32>>();
       final outIndptrLen = arena<Size>();
       final outIndices = arena<Pointer<Uint32>>();
@@ -389,7 +395,7 @@ abstract final class SparseModel2Vec {
       final outNnz = arena<Size>();
       final outError = arena<Pointer<Char>>();
 
-      _check(
+      checkNative(
         native.encode_sparse_documents(
           textPointers,
           count,
@@ -397,6 +403,7 @@ abstract final class SparseModel2Vec {
           k1 ?? double.nan,
           lengthExponent ?? double.nan,
           poolExponent ?? double.nan,
+          outDim,
           outIndptr,
           outIndptrLen,
           outIndices,
@@ -408,7 +415,7 @@ abstract final class SparseModel2Vec {
       );
 
       return _unpackSparseRows(
-        dim: dim,
+        dim: outDim.value,
         indptrPtr: outIndptr.value,
         indptrLen: outIndptrLen.value,
         indicesPtr: outIndices.value,
@@ -502,52 +509,6 @@ abstract final class SparseModel2Vec {
       }
       if (valuesPtr != nullptr) {
         native.free_floats(valuesPtr, nnz);
-      }
-    }
-  }
-
-  static LoadProgress _readLoadProgress({required bool terminal}) =>
-      using((arena) {
-        final outPhase = arena<Int>();
-        final outDownloaded = arena<Size>();
-        final outTotal = arena<Size>();
-        native.get_load_progress(outPhase, outDownloaded, outTotal);
-
-        var phase = switch (outPhase.value) {
-          2 => LoadPhase.downloading,
-          3 => LoadPhase.parsing,
-          4 => LoadPhase.done,
-          _ => LoadPhase.resolving,
-        };
-        if (!terminal && phase == LoadPhase.done) {
-          phase = LoadPhase.parsing;
-        }
-        return LoadProgress(
-          phase: phase,
-          bytesDownloaded: outDownloaded.value,
-          totalBytes: outTotal.value,
-        );
-      });
-
-  static void _validateMaxLength(int? maxLength) {
-    if (maxLength != null && maxLength <= 0) {
-      throw ArgumentError.value(maxLength, 'maxLength', 'must be positive');
-    }
-  }
-
-  static void _check(int code, Pointer<Pointer<Char>> outError) {
-    if (code != 0) {
-      final errPtr = outError.value;
-      if (errPtr == nullptr) {
-        throw Model2VecException.fromNative(code, 'native error (code $code)');
-      }
-      try {
-        throw Model2VecException.fromNative(
-          code,
-          errPtr.cast<Utf8>().toDartString(),
-        );
-      } finally {
-        native.free_string(errPtr);
       }
     }
   }

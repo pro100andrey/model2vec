@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'channel.dart';
 import 'exception.dart';
+import 'ffi_utils.dart';
 import 'model2vec_base.dart';
 import 'worker_protocol.dart';
 
@@ -33,10 +34,15 @@ class EmbeddingWorker {
   }
 
   /// Embeds [batch] on the worker isolate.
+  ///
+  /// Throws [ArgumentError] if [maxLength] is non-positive.
   Future<List<Float32List>> embedBatch(
     List<String> batch, {
     int? maxLength,
-  }) => _protocol.embedBatch(batch, maxLength: maxLength);
+  }) {
+    validateMaxLength(maxLength);
+    return _protocol.embedBatch(batch, maxLength: maxLength);
+  }
 
   /// Tears the worker down, failing any outstanding requests.
   Future<void> close() => _protocol.close();

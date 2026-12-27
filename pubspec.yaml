@@ -29,7 +29,7 @@ dev_dependencies:
 
 ffigen:
   name: Model2VecBindings
-  description: Bindings for model2vec-rs.
+  description: Bindings for m2v_ffi.
   output: "lib/src/model2vec_bindings.g.dart"
   ffi-native:
     asset-id: "package:model2vec/model2vec.so"

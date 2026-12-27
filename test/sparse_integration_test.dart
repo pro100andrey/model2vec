@@ -1,6 +1,9 @@
 @Tags(['integration'])
 library;
 
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:model2vec/model2vec.dart';
 import 'package:test/test.dart';
 
@@ -106,5 +109,123 @@ void main() {
       expect(sparse.dimension, shimmerDim);
       expect(sparse.isNotEmpty, isTrue);
     });
+
+    test(
+      'handles empty/all-UNK queries, tokenize, overrides, and async',
+      () async {
+        final empty = SparseModel2Vec.encodeQuery('');
+        expect(empty.isEmpty, isTrue);
+        expect(empty.dimension, shimmerDim);
+
+        final unkBatch = SparseModel2Vec.encodeQueries([
+          '',
+          'zzzznonexistenttokenxyz',
+        ]);
+        expect(unkBatch, hasLength(2));
+        expect(unkBatch[0].isEmpty, isTrue);
+
+        final tokens = SparseModel2Vec.tokenize('Password reset');
+        expect(tokens, isNotEmpty);
+
+        final defaultDoc = SparseModel2Vec.encodeDocument(
+          'alpha beta gamma delta',
+        );
+        final customDoc = SparseModel2Vec.encodeDocument(
+          'alpha beta gamma delta',
+          k1: 1.5,
+          lengthExponent: 0.75,
+          poolExponent: 1,
+          maxLength: 2,
+        );
+        expect(customDoc, isNot(equals(defaultDoc)));
+
+        final qAsync = await SparseModel2Vec.encodeQueryAsync('password reset');
+        expect(qAsync, equals(SparseModel2Vec.encodeQuery('password reset')));
+
+        final docs150 = List.generate(
+          150,
+          (i) => 'document number $i about search',
+        );
+        final dBatch = await SparseModel2Vec.encodeDocumentsAsync(docs150);
+        expect(dBatch, hasLength(150));
+        expect(
+          dBatch.last,
+          equals(SparseModel2Vec.encodeDocument(docs150.last)),
+        );
+      },
+    );
+
+    test('loads from bytes and isolates concurrent progress streams', () async {
+      final bytes = _cachedModelBytes(shimmerModelId);
+      if (bytes != null) {
+        SparseModel2Vec.loadModelFromBytes(
+          tokenizerBytes: bytes.tokenizer,
+          modelBytes: bytes.model,
+          configBytes: bytes.config,
+        );
+        expect(SparseModel2Vec.dimension, shimmerDim);
+      }
+
+      final denseCache = Directory.systemTemp.createTempSync('m2v_conc_dense_');
+      final sparseCache = Directory.systemTemp.createTempSync(
+        'm2v_conc_sparse_',
+      );
+      addTearDown(() {
+        Model2Vec.unloadModel();
+        SparseModel2Vec.unloadModel();
+        denseCache.deleteSync(recursive: true);
+        sparseCache.deleteSync(recursive: true);
+      });
+
+      final results = await Future.wait([
+        Model2Vec.loadModelWithProgress(
+          testModelId,
+          cacheDirectory: denseCache.path,
+          pollInterval: const Duration(milliseconds: 1),
+        ).toList(),
+        SparseModel2Vec.loadModelWithProgress(
+          shimmerModelId,
+          cacheDirectory: sparseCache.path,
+          pollInterval: const Duration(milliseconds: 1),
+        ).toList(),
+      ]);
+
+      for (final stream in results) {
+        expect(stream, isNotEmpty);
+        expect(stream.last.phase, LoadPhase.done);
+        for (final event in stream) {
+          final frac = event.fraction;
+          if (frac != null) {
+            expect(frac, inInclusiveRange(0.0, 1.0));
+          }
+        }
+      }
+    });
   });
+}
+
+({Uint8List tokenizer, Uint8List model, Uint8List config})? _cachedModelBytes(
+  String modelId,
+) {
+  final env = Platform.environment;
+  final hfHome = env['HF_HOME'] ?? '${env['HOME']}/.cache/huggingface';
+  final repoDir = 'models--${modelId.replaceAll('/', '--')}';
+  final snapshots = Directory('$hfHome/hub/$repoDir/snapshots');
+  if (!snapshots.existsSync()) {
+    return null;
+  }
+
+  for (final entry in snapshots.listSync().whereType<Directory>()) {
+    final tokenizer = File('${entry.path}/tokenizer.json');
+    final model = File('${entry.path}/model.safetensors');
+    final config = File('${entry.path}/config.json');
+    if (tokenizer.existsSync() && model.existsSync() && config.existsSync()) {
+      return (
+        tokenizer: tokenizer.readAsBytesSync(),
+        model: model.readAsBytesSync(),
+        config: config.readAsBytesSync(),
+      );
+    }
+  }
+  return null;
 }

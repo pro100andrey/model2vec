@@ -21,6 +21,8 @@ class SparseIndex {
   final _slots = <_Slot?>[];
   final _postings = <int, List<_Posting>>{};
   var _liveCount = 0;
+  var _totalPostings = 0;
+  var _livePostings = 0;
   int? _dimension;
 
   /// Number of stored documents.
@@ -48,6 +50,7 @@ class SparseIndex {
 
     final previousSlot = _idToSlot[id];
     if (previousSlot != null) {
+      _livePostings -= _slots[previousSlot]!.vector.nnz;
       _slots[previousSlot] = null;
       _liveCount--;
     }
@@ -58,6 +61,8 @@ class SparseIndex {
     _liveCount++;
 
     _addPostings(slot, vector);
+    _totalPostings += vector.nnz;
+    _livePostings += vector.nnz;
     _maybeCompact();
   }
 
@@ -73,12 +78,15 @@ class SparseIndex {
       return false;
     }
 
+    _livePostings -= _slots[slot]!.vector.nnz;
     _slots[slot] = null;
     _liveCount--;
 
     if (_liveCount == 0) {
       _slots.clear();
       _postings.clear();
+      _totalPostings = 0;
+      _livePostings = 0;
       _dimension = null;
     } else {
       _maybeCompact();
@@ -93,6 +101,8 @@ class SparseIndex {
     _slots.clear();
     _postings.clear();
     _liveCount = 0;
+    _totalPostings = 0;
+    _livePostings = 0;
     _dimension = null;
   }
 
@@ -101,17 +111,21 @@ class SparseIndex {
   ///
   /// Throws [ArgumentError] if `query.dimension` differs from [dimension].
   List<SearchResult> search(SparseVector query, {int topK = 5}) {
-    if (_liveCount == 0 || topK <= 0) {
+    if (_liveCount == 0) {
       return [];
     }
     _checkQueryDimension(query.dimension);
+    if (topK <= 0) {
+      return [];
+    }
 
-    final scores = _accumulateScores(query);
+    final acc = _accumulateScores(query);
     final hits = <SearchResult>[];
-    for (final entry in scores.entries) {
-      if (entry.value > 0.0) {
-        final slot = _slots[entry.key]!;
-        hits.add(SearchResult(slot.id, entry.value, payload: slot.payload));
+    for (final slotIdx in acc.touched) {
+      final score = acc.scores[slotIdx];
+      if (score > 0.0) {
+        final slot = _slots[slotIdx]!;
+        hits.add(SearchResult(slot.id, score, payload: slot.payload));
       }
     }
 
@@ -135,13 +149,14 @@ class SparseIndex {
     }
     _checkQueryDimension(query.dimension);
 
-    final scores = _accumulateScores(query);
+    final acc = _accumulateScores(query);
     final hits = <SearchResult>[];
     if (threshold > 0.0) {
-      for (final entry in scores.entries) {
-        if (entry.value >= threshold) {
-          final slot = _slots[entry.key]!;
-          hits.add(SearchResult(slot.id, entry.value, payload: slot.payload));
+      for (final slotIdx in acc.touched) {
+        final score = acc.scores[slotIdx];
+        if (score >= threshold) {
+          final slot = _slots[slotIdx]!;
+          hits.add(SearchResult(slot.id, score, payload: slot.payload));
         }
       }
     } else {
@@ -150,7 +165,7 @@ class SparseIndex {
         if (slot == null) {
           continue;
         }
-        final score = scores[i] ?? 0.0;
+        final score = acc.scores[i];
         if (score >= threshold) {
           hits.add(SearchResult(slot.id, score, payload: slot.payload));
         }
@@ -161,8 +176,12 @@ class SparseIndex {
     return hits;
   }
 
-  Map<int, double> _accumulateScores(SparseVector query) {
-    final scores = <int, double>{};
+  ({Float64List scores, List<int> touched}) _accumulateScores(
+    SparseVector query,
+  ) {
+    final scores = Float64List(_slots.length);
+    final seen = Uint8List(_slots.length);
+    final touched = <int>[];
     final qIdx = query.indices;
     final qVal = query.values;
     for (var i = 0; i < qIdx.length; i++) {
@@ -172,14 +191,18 @@ class SparseIndex {
       }
       final qw = qVal[i];
       for (final posting in list) {
-        if (_slots[posting.slot] == null) {
+        final slot = posting.slot;
+        if (_slots[slot] == null) {
           continue;
         }
-        scores[posting.slot] =
-            (scores[posting.slot] ?? 0.0) + qw * posting.weight;
+        if (seen[slot] == 0) {
+          seen[slot] = 1;
+          touched.add(slot);
+        }
+        scores[slot] += qw * posting.weight;
       }
     }
-    return scores;
+    return (scores: scores, touched: touched);
   }
 
   void _addPostings(int slot, SparseVector vector) {
@@ -191,7 +214,10 @@ class SparseIndex {
   }
 
   void _maybeCompact() {
-    if (_slots.length <= 16 || _liveCount * 2 >= _slots.length) {
+    final slotsSparse = _slots.length > 16 && _liveCount * 2 < _slots.length;
+    final postingsSparse =
+        _totalPostings > 256 && _livePostings * 2 < _totalPostings;
+    if (!slotsSparse && !postingsSparse) {
       return;
     }
 
@@ -211,6 +237,7 @@ class SparseIndex {
       _idToSlot[entry.id] = slot;
       _addPostings(slot, entry.vector);
     }
+    _totalPostings = _livePostings;
   }
 
   void _checkDimension(int dim) {
@@ -362,6 +389,11 @@ class SparseIndex {
         'corrupt SparseIndex blob: non-empty index has dim=0',
       );
     }
+    if (count == 0 && dim != 0) {
+      throw ArgumentError(
+        'corrupt SparseIndex blob: empty index has non-zero dim=$dim',
+      );
+    }
 
     final index = SparseIndex();
     for (var e = 0; e < count; e++) {
@@ -370,8 +402,11 @@ class SparseIndex {
       if (idLen > bytes.length - o) {
         throw ArgumentError('corrupt SparseIndex blob: idLen=$idLen truncated');
       }
-      final id = utf8.decode(bytes.sublist(o, o + idLen));
+      final id = utf8.decode(Uint8List.sublistView(bytes, o, o + idLen));
       o += idLen;
+      if (index.contains(id)) {
+        throw ArgumentError('corrupt SparseIndex blob: duplicate id "$id"');
+      }
 
       final nnz = data.getUint32(o, .little);
       o += 4;
@@ -398,14 +433,20 @@ class SparseIndex {
             'corrupt SparseIndex blob: payloadLen=$payloadLen truncated',
           );
         }
-        payload = utf8.decode(bytes.sublist(o, o + payloadLen));
+        payload = utf8.decode(Uint8List.sublistView(bytes, o, o + payloadLen));
         o += payloadLen;
       }
 
       index.add(
         id,
-        SparseVector(dimension: dim, indices: indices, values: values),
+        sparseVectorValidatedOwned(dim, indices, values),
         payload: payload,
+      );
+    }
+
+    if (o != bytes.length) {
+      throw ArgumentError(
+        'corrupt SparseIndex blob: ${bytes.length - o} trailing bytes',
       );
     }
 

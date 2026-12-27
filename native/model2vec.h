@@ -42,7 +42,19 @@ int init_embedder_from_bytes(
     size_t model_len,
     const unsigned char* config_ptr,
     size_t config_len,
+    int normalize,
     int quantize_int8,
+    char** out_error
+);
+
+/* Reads all active dense model metadata fields atomically under one lock. */
+int get_model_info(
+    int* out_dim,
+    int* out_vocab,
+    int* out_normalized,
+    int* out_quantized,
+    int* out_max_length,
+    int* out_median_token_length,
     char** out_error
 );
 
@@ -75,7 +87,6 @@ int generate_batch_embeddings_advanced(
     const char** texts_ptr,
     size_t count,
     size_t max_length,
-    size_t batch_size,
     float** out_data,
     size_t* out_dim,
     size_t* out_count,
@@ -133,6 +144,7 @@ int encode_sparse_queries(
     size_t count,
     size_t max_length,
     double norm_coefficient,
+    size_t* out_dim,
     uint32_t** out_indptr,
     size_t* out_indptr_len,
     uint32_t** out_indices,
@@ -148,6 +160,7 @@ int encode_sparse_documents(
     double k1,
     double length_exponent,
     double pool_exponent,
+    size_t* out_dim,
     uint32_t** out_indptr,
     size_t* out_indptr_len,
     uint32_t** out_indices,
@@ -169,14 +182,20 @@ int free_embedder(char** out_error);
 /*
  * Load progress
  * -------------
- * `get_load_progress` reports the current model load as a phase plus download
- * byte counts. Phases (out_phase):
+ * `get_load_progress` / `reset_load_progress` track dense model loads;
+ * `get_sparse_load_progress` / `reset_sparse_load_progress` track sparse model
+ * loads independently so concurrent hybrid loads never clobber each other.
+ * Phases (out_phase):
  *   0 idle    1 resolving    2 downloading    3 parsing    4 done
  * `out_downloaded` / `out_total` are 0 when unknown (before a download starts,
  * on a cache hit, or for a local path). Any null out-param is skipped.
- * `reset_load_progress` arms progress for a new load; call it before starting a
- * load so a previous load's terminal state is not observed. Neither fails.
+ * Call `reset_*_load_progress` before starting a load so a previous load's
+ * terminal state is not observed. None of these fail.
  */
 void get_load_progress(int* out_phase, size_t* out_downloaded, size_t* out_total);
 
 void reset_load_progress(void);
+
+void get_sparse_load_progress(int* out_phase, size_t* out_downloaded, size_t* out_total);
+
+void reset_sparse_load_progress(void);

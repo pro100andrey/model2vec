@@ -70,9 +70,9 @@ void main() {
       }
     });
 
-    test('stitches native chunks for more than 1024 texts', () {
-      // 2000 exceeds the internal FFI chunk size (1024), so this exercises the
-      // native multi-chunk stitching.
+    test('preserves row ordering on large parallel batches', () {
+      // Exercises parallel batch encoding across Rayon workers and row-major
+      // unpacking back into Dart.
       final texts = List.generate(2000, (i) => 'row number $i');
       final results = Model2Vec.generateBatchEmbeddings(texts);
       expect(results.length, 2000);

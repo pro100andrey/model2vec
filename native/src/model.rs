@@ -23,8 +23,18 @@ pub const DEFAULT_MAX_LENGTH: usize = 512;
 /// Largest left shift `quantize_int8` stores for a row.
 const MAX_SHIFT: u32 = 4;
 
+struct DenseScratch {
+    ids: Vec<u32>,
+    acc: Vec<i32>,
+}
+
 thread_local! {
-    static SCRATCH_IDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static SCRATCH: RefCell<DenseScratch> = const {
+        RefCell::new(DenseScratch {
+            ids: Vec::new(),
+            acc: Vec::new(),
+        })
+    };
 }
 
 // --- Load progress -------------------------------------------------------
@@ -40,50 +50,108 @@ pub const PHASE_PARSING: u8 = 3;
 /// The model is loaded and ready.
 pub const PHASE_DONE: u8 = 4;
 
-static LOAD_PHASE: AtomicU8 = AtomicU8::new(PHASE_IDLE);
-static LOAD_DOWNLOADED: AtomicUsize = AtomicUsize::new(0);
-static LOAD_TOTAL: AtomicUsize = AtomicUsize::new(0);
-
-/// Arms progress for a fresh load.
-pub fn begin_load() {
-    LOAD_DOWNLOADED.store(0, Ordering::Relaxed);
-    LOAD_TOTAL.store(0, Ordering::Relaxed);
-    LOAD_PHASE.store(PHASE_RESOLVING, Ordering::Relaxed);
+/// Independent atomic progress state for a single model slot (dense or sparse).
+pub(crate) struct LoadTracker {
+    phase: AtomicU8,
+    downloaded: AtomicUsize,
+    total: AtomicUsize,
 }
 
-pub(crate) fn set_phase(phase: u8) {
-    LOAD_PHASE.store(phase, Ordering::Relaxed);
+impl LoadTracker {
+    pub(crate) const fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(PHASE_IDLE),
+            downloaded: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn begin(&self) {
+        self.downloaded.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.phase.store(PHASE_RESOLVING, Ordering::Release);
+    }
+
+    pub(crate) fn set_phase(&self, phase: u8) {
+        self.phase.store(phase, Ordering::Release);
+    }
+
+    pub(crate) fn reset_idle(&self) {
+        self.downloaded.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.phase.store(PHASE_IDLE, Ordering::Release);
+    }
+
+    /// Snapshot of the tracker as `(phase, downloaded_bytes, total_bytes)`.
+    pub(crate) fn snapshot(&self) -> (u8, usize, usize) {
+        // Acquire pairs with Release stores to `phase` so preceding byte-count
+        // updates are visible on weakly ordered architectures (ARM64).
+        let phase = self.phase.load(Ordering::Acquire);
+        (
+            phase,
+            self.downloaded.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn start_guard(&'static self) -> LoadGuard {
+        self.begin();
+        LoadGuard(self, false)
+    }
 }
 
-/// Snapshot of the current load as `(phase, downloaded_bytes, total_bytes)`.
-pub fn load_progress() -> (u8, usize, usize) {
-    (
-        LOAD_PHASE.load(Ordering::Relaxed),
-        LOAD_DOWNLOADED.load(Ordering::Relaxed),
-        LOAD_TOTAL.load(Ordering::Relaxed),
-    )
+/// Resets a tracker back to `PHASE_IDLE` if a load exits early on error/panic.
+pub(crate) struct LoadGuard(&'static LoadTracker, bool);
+
+impl LoadGuard {
+    pub(crate) fn complete(mut self) {
+        self.1 = true;
+        self.0.set_phase(PHASE_DONE);
+    }
 }
 
-struct AtomicProgress;
+impl Drop for LoadGuard {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.reset_idle();
+        }
+    }
+}
 
-impl Progress for AtomicProgress {
+pub(crate) static DENSE_LOAD: LoadTracker = LoadTracker::new();
+pub(crate) static SPARSE_LOAD: LoadTracker = LoadTracker::new();
+
+struct TrackerProgress(&'static LoadTracker);
+
+impl Progress for TrackerProgress {
     fn init(&mut self, size: usize, _filename: &str) {
-        LOAD_TOTAL.store(size, Ordering::Relaxed);
-        LOAD_DOWNLOADED.store(0, Ordering::Relaxed);
-        LOAD_PHASE.store(PHASE_DOWNLOADING, Ordering::Relaxed);
+        self.0.total.store(size, Ordering::Relaxed);
+        self.0.downloaded.store(0, Ordering::Relaxed);
+        self.0.phase.store(PHASE_DOWNLOADING, Ordering::Release);
     }
 
     fn update(&mut self, size: usize) {
-        LOAD_DOWNLOADED.fetch_add(size, Ordering::Relaxed);
+        self.0.downloaded.fetch_add(size, Ordering::Relaxed);
     }
 
     fn finish(&mut self) {
-        let total = LOAD_TOTAL.load(Ordering::Relaxed);
-        LOAD_DOWNLOADED.store(total, Ordering::Relaxed);
+        let total = self.0.total.load(Ordering::Relaxed);
+        self.0.downloaded.store(total, Ordering::Relaxed);
     }
 }
 
 // --- Zero-copy backing store ---------------------------------------------
+
+/// Types for which any aligned bit pattern is valid and immutable sharing across
+/// threads is sound.
+///
+/// # Safety
+/// Every possible bit pattern of `size_of::<Self>()` bytes must represent a
+/// valid value of `Self`, with no interior mutability.
+pub(crate) unsafe trait Pod: Copy + Send + Sync + 'static {}
+unsafe impl Pod for f32 {}
+unsafe impl Pod for i8 {}
+unsafe impl Pod for u32 {}
 
 /// Contiguous read-only slice backed either by an owned `Vec<T>` or directly
 /// by a page-aligned region of an `Arc<Mmap>` (zero heap allocation, demand
@@ -98,9 +166,10 @@ pub(crate) enum Backing<T: 'static> {
 }
 
 // SAFETY: `Mmap` is read-only and immutable after creation; `ptr` remains valid
-// for as long as `_mmap` stays alive inside the same enum variant.
-unsafe impl<T: Send> Send for Backing<T> {}
-unsafe impl<T: Sync> Sync for Backing<T> {}
+// for as long as `_mmap` stays alive inside the same enum variant. Requiring
+// `T: Send + Sync` ensures cloning and sharing `&[T]` across threads is sound.
+unsafe impl<T: Send + Sync> Send for Backing<T> {}
+unsafe impl<T: Send + Sync> Sync for Backing<T> {}
 
 impl<T: Clone> Clone for Backing<T> {
     fn clone(&self) -> Self {
@@ -135,7 +204,7 @@ impl<T> Deref for Backing<T> {
 
 /// Maps `raw` directly from `mmap` when running little-endian, aligned for
 /// `T`, and contained within `mmap`; otherwise decodes into an owned `Vec<T>`.
-pub(crate) fn backing_from_slice<T: Copy + 'static>(
+pub(crate) fn backing_from_slice<T: Pod>(
     mmap: Option<&Arc<Mmap>>,
     raw: &[u8],
     count: usize,
@@ -210,18 +279,33 @@ pub(crate) fn config_max_length(cfg: &Value) -> Result<Option<usize>> {
     match cfg.get("max_length") {
         None => Ok(Some(DEFAULT_MAX_LENGTH)),
         Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .map(Some)
-            .ok_or_else(|| anyhow!("invalid max_length in config.json: {value}")),
+        Some(value) => {
+            let n = value
+                .as_u64()
+                .filter(|&n| (1..=i32::MAX as u64).contains(&n))
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| anyhow!("invalid max_length in config.json: {value}"))?;
+            Ok(Some(n))
+        }
     }
 }
 
 pub(crate) fn truncate_str(s: &str, max_tokens: usize, median_len: usize) -> &str {
-    s.char_indices()
-        .nth(max_tokens.saturating_mul(median_len))
-        .map_or(s, |(byte_idx, _)| &s[..byte_idx])
+    let s = s.trim_start();
+    let budget = max_tokens.saturating_mul(median_len).max(32);
+    let Some((byte_idx, _)) = s.char_indices().nth(budget) else {
+        return s;
+    };
+    let tail = &s[byte_idx..];
+    let mut end = byte_idx;
+    for (rel, c) in tail.char_indices() {
+        if c.is_whitespace() || rel >= 64 {
+            end = byte_idx + rel;
+            break;
+        }
+        end = byte_idx + rel + c.len_utf8();
+    }
+    &s[..end]
 }
 
 fn match_local_layout(folder: &Path) -> Option<ModelFiles> {
@@ -267,6 +351,40 @@ fn is_unauthorized(err: &anyhow::Error) -> bool {
     })
 }
 
+fn normalize_token(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("invalid Hugging Face token: contains control characters");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn sanitize_subfolder(subfolder: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = subfolder else {
+        return Ok(None);
+    };
+    let s = raw.trim_matches('/');
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.bytes().any(|b| matches!(b, b'\\' | b'?' | b'#' | 0)) {
+        bail!("invalid subfolder '{raw}': contains forbidden character");
+    }
+    if Path::new(s)
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        bail!("invalid subfolder '{raw}': must be a relative path without parent segments");
+    }
+    Ok(Some(s.to_owned()))
+}
+
 fn normalize_env_token(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
@@ -280,11 +398,12 @@ fn fetch_weights_with_progress(
     cache: &Cache,
     repo_id: &str,
     filename: String,
+    tracker: &'static LoadTracker,
 ) -> Result<Option<PathBuf>> {
     if let Some(path) = cache.model(repo_id.to_owned()).get(&filename) {
         return Ok(Some(path));
     }
-    match repo.download_with_progress(&filename, AtomicProgress) {
+    match repo.download_with_progress(&filename, TrackerProgress(tracker)) {
         Ok(path) => Ok(Some(path)),
         Err(e) if is_not_found(&e) => Ok(None),
         Err(e) => Err(e.into()),
@@ -296,6 +415,7 @@ fn resolve_hub_model_files(
     cache: &Cache,
     repo_id: &str,
     prefix: &str,
+    tracker: &'static LoadTracker,
 ) -> Result<ModelFiles> {
     let fetch = |path: String| -> Result<Option<PathBuf>> {
         match repo.get(&path) {
@@ -308,8 +428,14 @@ fn resolve_hub_model_files(
         .ok_or_else(|| anyhow!("missing config.json in '{prefix}'"))?;
     let tokenizer = fetch(format!("{prefix}tokenizer.json"))?
         .ok_or_else(|| anyhow!("missing tokenizer.json in '{prefix}'"))?;
-    let model = fetch_weights_with_progress(repo, cache, repo_id, format!("{prefix}model.safetensors"))?
-        .ok_or_else(|| anyhow!("missing model.safetensors in '{prefix}'"))?;
+    let model = fetch_weights_with_progress(
+        repo,
+        cache,
+        repo_id,
+        format!("{prefix}model.safetensors"),
+        tracker,
+    )?
+    .ok_or_else(|| anyhow!("missing model.safetensors in '{prefix}'"))?;
     Ok(ModelFiles {
         tokenizer,
         model,
@@ -375,6 +501,15 @@ impl StaticModel {
         if cols == 0 {
             bail!("embedding dimension must be greater than 0");
         }
+        if rows == 0 {
+            bail!("embedding row count must be greater than 0");
+        }
+        if tokenizer.id_bound() > rows {
+            bail!(
+                "tokenizer can produce {} token IDs, but embeddings table has {rows} rows",
+                tokenizer.id_bound()
+            );
+        }
         let count = rows
             .checked_mul(cols)
             .ok_or_else(|| anyhow!("embedding shape overflow"))?;
@@ -413,15 +548,18 @@ impl StaticModel {
         normalize: Option<bool>,
         subfolder: Option<&str>,
     ) -> Result<Self> {
-        begin_load();
-        let files = resolve_model_files(repo_or_path, token, cache_dir, subfolder)?;
-        set_phase(PHASE_PARSING);
+        let guard = DENSE_LOAD.start_guard();
+        let files =
+            resolve_model_files(repo_or_path, token, cache_dir, subfolder, &DENSE_LOAD)?;
+        DENSE_LOAD.set_phase(PHASE_PARSING);
         let tokenizer_bytes = fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
         let config_bytes = fs::read(&files.config).context("failed to read config.json")?;
         let model_file = fs::File::open(&files.model).context("failed to open model.safetensors")?;
-        // SAFETY: read-only mapping kept alive inside `Backing::Mmap` for as
-        // long as the model stays loaded (dropped immediately if quantized).
-        let mmap = Arc::new(unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?);
+        // SAFETY: `model.safetensors` is treated as immutable on disk for the
+        // lifetime of the read-only mapping stored in `Arc<Mmap>` (and is
+        // dropped immediately when `quantize_int8` replaces the backing store).
+        let mmap =
+            Arc::new(unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?);
         let model = Self::from_bytes_inner(
             &tokenizer_bytes,
             &mmap[..],
@@ -429,7 +567,7 @@ impl StaticModel {
             normalize,
             Some(&mmap),
         )?;
-        set_phase(PHASE_DONE);
+        guard.complete();
         Ok(model)
     }
 
@@ -441,12 +579,18 @@ impl StaticModel {
         cols: usize,
         normalize: bool,
     ) -> Result<Self> {
-        if cols == 0 || rows.checked_mul(cols) != Some(embeddings.len()) {
+        if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(embeddings.len()) {
             bail!(
                 "embeddings length {} != rows {} * cols {}",
                 embeddings.len(),
                 rows,
                 cols
+            );
+        }
+        if tokenizer.id_bound() > rows {
+            bail!(
+                "tokenizer can produce {} token IDs, but embeddings table has {rows} rows",
+                tokenizer.id_bound()
             );
         }
         let median_token_length = tokenizer.median_token_length();
@@ -473,12 +617,18 @@ impl StaticModel {
         cols: usize,
         normalize: bool,
     ) -> Result<Self> {
-        if cols == 0 || rows.checked_mul(cols) != Some(embeddings.len()) {
+        if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(embeddings.len()) {
             bail!(
                 "embeddings length {} != rows {} * cols {}",
                 embeddings.len(),
                 rows,
                 cols
+            );
+        }
+        if tokenizer.id_bound() > rows {
+            bail!(
+                "tokenizer can produce {} token IDs, but embeddings table has {rows} rows",
+                tokenizer.id_bound()
             );
         }
         let median_token_length = tokenizer.median_token_length();
@@ -512,35 +662,43 @@ impl StaticModel {
     }
 
     fn row_f32<'a>(&self, table: &'a [f32], r: usize) -> Result<&'a [f32]> {
-        let dim = self.cols;
-        table
-            .get(r * dim..r * dim + dim)
-            .ok_or_else(|| anyhow!("token row {r} out of range (vocab size {})", self.rows))
+        if r >= self.rows {
+            bail!("token row {r} out of range (vocab size {})", self.rows);
+        }
+        let start = r * self.cols;
+        Ok(&table[start..start + self.cols])
     }
 
     fn row_i8<'a>(&self, table: &'a [i8], r: usize) -> Result<&'a [i8]> {
-        let dim = self.cols;
-        table
-            .get(r * dim..r * dim + dim)
-            .ok_or_else(|| anyhow!("token row {r} out of range (vocab size {})", self.rows))
+        if r >= self.rows {
+            bail!("token row {r} out of range (vocab size {})", self.rows);
+        }
+        let start = r * self.cols;
+        Ok(&table[start..start + self.cols])
     }
 
     /// Encodes `sentences` into one flat, row-major `sentences.len() * cols`
-    /// buffer using thread-local scratch token-ID buffers.
+    /// buffer using thread-local scratch buffers.
     pub fn encode_flat(
         &self,
         sentences: &[String],
         max_length: Option<usize>,
-        _batch_size: usize,
     ) -> Result<Vec<f32>> {
         let dim = self.cols;
-        let mut out = vec![0.0_f32; sentences.len() * dim];
+        let total = sentences
+            .len()
+            .checked_mul(dim)
+            .ok_or_else(|| anyhow!("batch output length overflow"))?;
+        let mut out = vec![0.0_f32; total];
         if sentences.len() == 1 {
             self.encode_one_into(&sentences[0], max_length, &mut out)?;
         } else if !sentences.is_empty() {
+            let threads = rayon::current_num_threads().max(1);
+            let min_len = sentences.len().div_ceil(threads).clamp(4, 64);
             sentences
                 .par_iter()
                 .zip(out.par_chunks_mut(dim))
+                .with_min_len(min_len)
                 .try_for_each(|(text, dst)| self.encode_one_into(text, max_length, dst))?;
         }
         Ok(out)
@@ -555,17 +713,28 @@ impl StaticModel {
         let truncated = max_length
             .map(|max_tok| truncate_str(text, max_tok, self.median_token_length))
             .unwrap_or(text);
-        SCRATCH_IDS.with(|cell| {
-            let mut ids = cell.borrow_mut();
+        SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let DenseScratch { ids, acc } = &mut *scratch;
             ids.clear();
-            self.tokenizer.encode_ids_into(truncated, &mut ids);
-            self.pool_into(&ids, max_length, dst)
+            self.tokenizer.encode_ids_into(truncated, ids);
+            let res = self.pool_into(ids, max_length, acc, dst);
+            if ids.capacity() > 16_384 {
+                ids.shrink_to(16_384);
+            }
+            res
         })
     }
 
     /// Mean-pools `ids` — skipping unk tokens, then keeping at most
     /// `max_tokens` — into `dst`, an already-zeroed `cols`-length slice.
-    fn pool_into(&self, ids: &[u32], max_tokens: Option<usize>, dst: &mut [f32]) -> Result<()> {
+    fn pool_into(
+        &self,
+        ids: &[u32],
+        max_tokens: Option<usize>,
+        acc: &mut Vec<i32>,
+        dst: &mut [f32],
+    ) -> Result<()> {
         let mut count = 0_usize;
         let tokens = ids
             .iter()
@@ -589,7 +758,8 @@ impl StaticModel {
                     0
                 };
                 let per_chunk = i32::MAX as usize / (128 << max_shift);
-                let mut acc = vec![0_i32; self.cols];
+                acc.clear();
+                acc.resize(self.cols, 0);
                 let mut in_chunk = 0_usize;
 
                 for tok in tokens {
@@ -606,7 +776,7 @@ impl StaticModel {
                     }
                     in_chunk += 1;
                     if in_chunk == per_chunk {
-                        for (d, a) in dst.iter_mut().zip(&mut acc) {
+                        for (d, a) in dst.iter_mut().zip(acc.iter_mut()) {
                             *d += *a as f32;
                             *a = 0;
                         }
@@ -615,7 +785,7 @@ impl StaticModel {
                 }
 
                 if in_chunk > 0 {
-                    for (d, &a) in dst.iter_mut().zip(&acc) {
+                    for (d, &a) in dst.iter_mut().zip(acc.iter()) {
                         *d += a as f32;
                     }
                 }
@@ -716,10 +886,13 @@ pub(crate) fn resolve_model_files<P: AsRef<Path>>(
     token: Option<&str>,
     cache_dir: Option<&Path>,
     subfolder: Option<&str>,
+    tracker: &'static LoadTracker,
 ) -> Result<ModelFiles> {
+    let clean_sub = sanitize_subfolder(subfolder)?;
     let base = repo_or_path.as_ref();
     if base.exists() {
-        let folder = subfolder
+        let folder = clean_sub
+            .as_deref()
             .map(|s| base.join(s))
             .unwrap_or_else(|| base.to_path_buf());
         return match_local_layout(&folder).ok_or_else(|| {
@@ -730,7 +903,8 @@ pub(crate) fn resolve_model_files<P: AsRef<Path>>(
         repo_or_path.as_ref().to_string_lossy().as_ref(),
         token,
         cache_dir,
-        subfolder,
+        clean_sub.as_deref(),
+        tracker,
     )
 }
 
@@ -739,7 +913,9 @@ fn download_model_files(
     token: Option<&str>,
     cache_dir: Option<&Path>,
     subfolder: Option<&str>,
+    tracker: &'static LoadTracker,
 ) -> Result<ModelFiles> {
+    let explicit_token = normalize_token(token)?;
     let cache = match cache_dir {
         Some(path) => Cache::new(path.to_path_buf()),
         None => Cache::default(),
@@ -758,16 +934,16 @@ fn download_model_files(
         }
         let api = builder.build().context("hf-hub API init failed")?;
         let repo = api.model(repo_id.to_owned());
-        resolve_hub_model_files(&repo, &cache, repo_id, &prefix)
+        resolve_hub_model_files(&repo, &cache, repo_id, &prefix, tracker)
     };
 
-    let result = if let Some(tok) = token {
-        try_fetch(Some(Some(tok.to_owned())))
+    let result = if let Some(tok) = explicit_token {
+        try_fetch(Some(Some(tok)))
     } else {
         let initial = env_hf_token().map(Some);
         match try_fetch(initial) {
             Err(err) if is_unauthorized(&err) => {
-                begin_load();
+                tracker.begin();
                 try_fetch(Some(None))
             }
             other => other,
@@ -812,7 +988,7 @@ mod tests {
 
     fn encode(m: &StaticModel, texts: &[&str], max_length: Option<usize>) -> Vec<f32> {
         let sentences: Vec<String> = texts.iter().map(|s| s.to_string()).collect();
-        m.encode_flat(&sentences, max_length, 32).unwrap()
+        m.encode_flat(&sentences, max_length).unwrap()
     }
 
     fn assert_close(actual: &[f32], expected: &[f32]) {
@@ -878,7 +1054,8 @@ mod tests {
     fn max_tokens_truncates_after_unk_removal() {
         let m = model(false);
         let mut dst = vec![0.0_f32; 2];
-        m.pool_into(&[0, 3], Some(1), &mut dst).unwrap();
+        let mut acc = Vec::new();
+        m.pool_into(&[0, 3], Some(1), &mut acc, &mut dst).unwrap();
         assert_close(&dst, &[5.0, 6.0]);
     }
 
@@ -922,6 +1099,7 @@ mod tests {
         assert!(matches!(m.embeddings, Embeddings::I8(Backing::Mmap { .. })));
         assert_close(&encode(&m, &["hello world"], None), &[20.0, 30.0]);
 
+        drop(m);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -940,7 +1118,9 @@ mod tests {
         let tokenizer = FastWordPiece::from_json_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
         let m = StaticModel::from_owned_i8(tokenizer, vec![-128; 8], 4, 2, false).unwrap();
         let mut dst = vec![0.0_f32; 2];
-        m.pool_into(&vec![1_u32; 20_000_000], None, &mut dst).unwrap();
+        let mut acc = Vec::new();
+        m.pool_into(&vec![1_u32; 20_000_000], None, &mut acc, &mut dst)
+            .unwrap();
         assert!((dst[0] + 128.0).abs() < 1e-3 && (dst[1] + 128.0).abs() < 1e-3);
     }
 
@@ -978,5 +1158,43 @@ mod tests {
             normalize_env_token(Some("  hf_abc123 \n".to_string())),
             Some("hf_abc123".to_string())
         );
+
+        let zero_cfg: Value = serde_json::from_str(r#"{"max_length": 0}"#).unwrap();
+        let huge_cfg: Value = serde_json::from_str(r#"{"max_length": 3000000000}"#).unwrap();
+        assert!(config_max_length(&zero_cfg).is_err());
+        assert!(config_max_length(&huge_cfg).is_err());
+        assert!(normalize_token(Some("bad\ntoken")).is_err());
+        assert_eq!(normalize_token(Some("   ")).unwrap(), None);
+        assert_eq!(normalize_token(Some(" hf_ok \t")).unwrap(), Some("hf_ok".to_string()));
+    }
+
+    #[test]
+    fn validates_rows_and_id_bound_on_load() {
+        let raw_zero = [];
+        let empty = make_safetensors(&[("embeddings", "F32", vec![0, 2], &raw_zero)]);
+        assert!(StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &empty, br#"{}"#, None).is_err());
+
+        let raw_small = [0_u8; 16];
+        let small = make_safetensors(&[("embeddings", "F32", vec![2, 2], &raw_small)]);
+        let err = StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &small, br#"{}"#, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("token IDs"), "{err}");
+    }
+
+    #[test]
+    fn sanitize_subfolder_and_truncate_str_edges() {
+        assert_eq!(sanitize_subfolder(None).unwrap(), None);
+        assert_eq!(sanitize_subfolder(Some("")).unwrap(), None);
+        assert_eq!(sanitize_subfolder(Some("///")).unwrap(), None);
+        assert_eq!(sanitize_subfolder(Some("/sub/dir/")).unwrap(), Some("sub/dir".to_string()));
+        assert!(sanitize_subfolder(Some("../etc")).is_err());
+        assert!(sanitize_subfolder(Some("a\\b")).is_err());
+        assert!(sanitize_subfolder(Some("a?b")).is_err());
+
+        // Leading whitespace is stripped and words are kept intact past budget.
+        let s = "          hello world internationalization";
+        let cut = truncate_str(s, 1, 5);
+        assert!(cut.starts_with("hello world"), "unexpected cut: {cut:?}");
+        assert!(cut.ends_with("internationalization"), "sliced word: {cut:?}");
     }
 }

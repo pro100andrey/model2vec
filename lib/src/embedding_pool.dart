@@ -4,6 +4,7 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'embedding_worker.dart';
+import 'ffi_utils.dart';
 
 /// A pool of worker isolates that embed batches concurrently.
 ///
@@ -55,10 +56,13 @@ class EmbeddingPool {
 
   /// Embeds [batch] on the least-busy worker. Safe to call concurrently — each
   /// call runs on a (potentially) different worker, in parallel.
+  ///
+  /// Throws [ArgumentError] if [maxLength] is non-positive.
   Future<List<Float32List>> embedBatch(
     List<String> batch, {
     int? maxLength,
   }) {
+    validateMaxLength(maxLength);
     final worker = _leastBusyIndex();
     _inFlight[worker]++;
 
@@ -72,12 +76,17 @@ class EmbeddingPool {
   ///
   /// All batches are dispatched at once; for very large inputs, feed them in
   /// windows to bound memory.
+  ///
+  /// Throws [ArgumentError] if [maxLength] is non-positive.
   Future<List<List<Float32List>>> embedBatches(
     List<List<String>> batches, {
     int? maxLength,
-  }) => .wait(
-    batches.map((batch) => embedBatch(batch, maxLength: maxLength)),
-  );
+  }) {
+    validateMaxLength(maxLength);
+    return .wait(
+      batches.map((batch) => embedBatch(batch, maxLength: maxLength)),
+    );
+  }
 
   /// Tears down every worker in the pool.
   Future<void> close() => .wait(_workers.map((worker) => worker.close()));

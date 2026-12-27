@@ -20,7 +20,7 @@ final class RecommendedModel {
     required this.lang,
     required this.params,
     required this.description,
-    this.family = ModelFamily.blink,
+    this.family = .blink,
     this.dimension,
     this.isQuantized = false,
     this.isSparse = false,

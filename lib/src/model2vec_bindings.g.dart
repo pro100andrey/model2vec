@@ -19,6 +19,7 @@ import 'dart:ffi' as ffi;
     ffi.Double,
     ffi.Double,
     ffi.Double,
+    ffi.Pointer<ffi.Size>,
     ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
     ffi.Pointer<ffi.Size>,
     ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
@@ -34,6 +35,7 @@ external int encode_sparse_documents(
   double k1,
   double length_exponent,
   double pool_exponent,
+  ffi.Pointer<ffi.Size> out_dim,
   ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indptr,
   ffi.Pointer<ffi.Size> out_indptr_len,
   ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indices,
@@ -48,6 +50,7 @@ external int encode_sparse_documents(
     ffi.Size,
     ffi.Size,
     ffi.Double,
+    ffi.Pointer<ffi.Size>,
     ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
     ffi.Pointer<ffi.Size>,
     ffi.Pointer<ffi.Pointer<ffi.Uint32>>,
@@ -61,6 +64,7 @@ external int encode_sparse_queries(
   int count,
   int max_length,
   double norm_coefficient,
+  ffi.Pointer<ffi.Size> out_dim,
   ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indptr,
   ffi.Pointer<ffi.Size> out_indptr_len,
   ffi.Pointer<ffi.Pointer<ffi.Uint32>> out_indices,
@@ -101,7 +105,6 @@ external void free_u32s(
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
     ffi.Size,
     ffi.Size,
-    ffi.Size,
     ffi.Pointer<ffi.Pointer<ffi.Float>>,
     ffi.Pointer<ffi.Size>,
     ffi.Pointer<ffi.Size>,
@@ -112,7 +115,6 @@ external int generate_batch_embeddings_advanced(
   ffi.Pointer<ffi.Pointer<ffi.Char>> texts_ptr,
   int count,
   int max_length,
-  int batch_size,
   ffi.Pointer<ffi.Pointer<ffi.Float>> out_data,
   ffi.Pointer<ffi.Size> out_dim,
   ffi.Pointer<ffi.Size> out_count,
@@ -178,6 +180,27 @@ external int get_median_token_length(
     ffi.Pointer<ffi.Int>,
     ffi.Pointer<ffi.Int>,
     ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+  )
+>()
+external int get_model_info(
+  ffi.Pointer<ffi.Int> out_dim,
+  ffi.Pointer<ffi.Int> out_vocab,
+  ffi.Pointer<ffi.Int> out_normalized,
+  ffi.Pointer<ffi.Int> out_quantized,
+  ffi.Pointer<ffi.Int> out_max_length,
+  ffi.Pointer<ffi.Int> out_median_token_length,
+  ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<
+  ffi.Int Function(
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Int>,
     ffi.Pointer<ffi.Double>,
     ffi.Pointer<ffi.Double>,
     ffi.Pointer<ffi.Double>,
@@ -194,6 +217,19 @@ external int get_sparse_info(
   ffi.Pointer<ffi.Double> out_length_exp,
   ffi.Pointer<ffi.Double> out_pool_exp,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
+);
+
+@ffi.Native<
+  ffi.Void Function(
+    ffi.Pointer<ffi.Int>,
+    ffi.Pointer<ffi.Size>,
+    ffi.Pointer<ffi.Size>,
+  )
+>()
+external void get_sparse_load_progress(
+  ffi.Pointer<ffi.Int> out_phase,
+  ffi.Pointer<ffi.Size> out_downloaded,
+  ffi.Pointer<ffi.Size> out_total,
 );
 
 @ffi.Native<
@@ -234,6 +270,7 @@ external int init_embedder_advanced(
     ffi.Pointer<ffi.UnsignedChar>,
     ffi.Size,
     ffi.Int,
+    ffi.Int,
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
   )
 >()
@@ -244,6 +281,7 @@ external int init_embedder_from_bytes(
   int model_len,
   ffi.Pointer<ffi.UnsignedChar> config_ptr,
   int config_len,
+  int normalize,
   int quantize_int8,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
 );
@@ -310,6 +348,9 @@ external int is_sparse_loaded();
 
 @ffi.Native<ffi.Void Function()>()
 external void reset_load_progress();
+
+@ffi.Native<ffi.Void Function()>()
+external void reset_sparse_load_progress();
 
 @ffi.Native<
   ffi.Int Function(

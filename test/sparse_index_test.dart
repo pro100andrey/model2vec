@@ -101,12 +101,43 @@ void main() {
       expect(() => index.add('c', _sv({1: 1.0}, dim: 50)), throwsArgumentError);
       expect(() => index.search(_sv({1: 1.0}, dim: 50)), throwsArgumentError);
       expect(
+        () => index.search(_sv({1: 1.0}, dim: 50), topK: 0),
+        throwsArgumentError,
+      );
+      expect(
         () => index.searchWithThreshold(
           _sv({1: 1.0}, dim: 50),
           threshold: 0,
         ),
         throwsArgumentError,
       );
+    });
+
+    test('compacts posting tombstones and round-trips uncompacted slots', () {
+      final index = SparseIndex()
+        ..add('anchor-1', _sv({1: 1.0}))
+        ..add('anchor-2', _sv({2: 2.0}));
+
+      // Overwrite a single large document repeatedly without triggering slot
+      // compaction so posting-tombstone compaction is exercised.
+      for (var i = 0; i < 6; i++) {
+        final entries = <int, double>{
+          for (var t = 10; t < 70; t++) t: (i + 1).toDouble(),
+        };
+        index.add('big', _sv(entries));
+      }
+      expect(index.length, 3);
+      final hit = index.search(_sv({10: 1.0})).single;
+      expect(hit.id, 'big');
+      expect(hit.score, closeTo(6.0, 1e-6));
+
+      // Remove one anchor (leaves uncompacted tombstone) and round-trip.
+      expect(index.remove('anchor-1'), isTrue);
+      final restored = SparseIndex.fromBytes(index.toBytes());
+      expect(restored.length, 2);
+      expect(restored.contains('anchor-1'), isFalse);
+      expect(restored.search(_sv({1: 1.0})), isEmpty);
+      expect(restored.search(_sv({2: 1.0})).single.id, 'anchor-2');
     });
 
     test(
@@ -152,6 +183,36 @@ void main() {
         ..setUint32(5, 100, .little)
         ..setUint32(9, 1000000, .little);
       expect(() => SparseIndex.fromBytes(huge), throwsArgumentError);
+
+      // Trailing garbage after a valid blob is rejected.
+      final valid = (SparseIndex()..add('a', _sv({1: 1.0}))).toBytes();
+      final trailing = Uint8List(valid.length + 1)
+        ..setRange(0, valid.length, valid);
+      expect(() => SparseIndex.fromBytes(trailing), throwsArgumentError);
+
+      // Empty index with non-zero dimension is rejected.
+      final badEmpty = SparseIndex().toBytes();
+      ByteData.sublistView(badEmpty).setUint32(5, 100, .little);
+      expect(() => SparseIndex.fromBytes(badEmpty), throwsArgumentError);
+
+      // Corrupt NaN value inside an entry is rejected.
+      final badVal = Uint8List.fromList(valid);
+      // 13 header + 4 idLen + 1 id + 4 nnz + 4 idx = 26 -> value starts at 26.
+      ByteData.sublistView(badVal).setFloat32(26, double.nan, .little);
+      expect(() => SparseIndex.fromBytes(badVal), throwsArgumentError);
+
+      // Duplicate document id inside blob is rejected.
+      final entryBytes = valid.sublist(13);
+      final dup = Uint8List(13 + entryBytes.length * 2)
+        ..setRange(0, 13, valid)
+        ..setRange(13, 13 + entryBytes.length, entryBytes)
+        ..setRange(
+          13 + entryBytes.length,
+          13 + entryBytes.length * 2,
+          entryBytes,
+        );
+      ByteData.sublistView(dup).setUint32(9, 2, .little);
+      expect(() => SparseIndex.fromBytes(dup), throwsArgumentError);
     });
   });
 }

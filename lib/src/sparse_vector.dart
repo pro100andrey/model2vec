@@ -8,9 +8,9 @@ import 'dart:typed_data';
 final class SparseVector {
   /// Creates a validated [SparseVector], copying [indices] and [values].
   ///
-  /// Throws [ArgumentError] if [dimension] is non-positive, the array lengths
-  /// differ, any index is out of `[0, dimension)`, or [indices] are not
-  /// strictly ascending.
+  /// Throws [ArgumentError] if [dimension] is not in `1..2147483647`, the array
+  /// lengths differ, any index is out of `[0, dimension)`, [indices] are not
+  /// strictly ascending, or any value is non-finite or zero.
   SparseVector({
     required this.dimension,
     required Uint32List indices,
@@ -25,11 +25,15 @@ final class SparseVector {
   /// Builds a [SparseVector] from a map of `tokenId -> weight`.
   ///
   /// Zero-valued entries are dropped and indices are sorted ascending.
-  /// Throws [ArgumentError] if [dimension] is non-positive, any key is outside
-  /// `[0, dimension)`, or any value is non-finite.
+  /// Throws [ArgumentError] if [dimension] is not in `1..2147483647`, any key
+  /// is outside `[0, dimension)`, or any value is non-finite.
   factory SparseVector.fromMap(int dimension, Map<int, double> entries) {
-    if (dimension <= 0) {
-      throw ArgumentError.value(dimension, 'dimension', 'must be positive');
+    if (dimension <= 0 || dimension > _maxDimension) {
+      throw ArgumentError.value(
+        dimension,
+        'dimension',
+        'must be in 1..$_maxDimension',
+      );
     }
 
     final kept = <MapEntry<int, double>>[];
@@ -114,6 +118,7 @@ final class SparseVector {
 
   static const _magic = 'M2VV';
   static const _version = 1;
+  static const _maxDimension = 0x7FFFFFFF;
 
   /// Size of the vocabulary space this vector lives in.
   final int dimension;
@@ -208,8 +213,12 @@ final class SparseVector {
   }
 
   static void _validate(int dimension, Uint32List indices, Float32List values) {
-    if (dimension <= 0) {
-      throw ArgumentError.value(dimension, 'dimension', 'must be positive');
+    if (dimension <= 0 || dimension > _maxDimension) {
+      throw ArgumentError.value(
+        dimension,
+        'dimension',
+        'must be in 1..$_maxDimension',
+      );
     }
     if (indices.length != values.length) {
       throw ArgumentError(
@@ -228,6 +237,14 @@ final class SparseVector {
         throw ArgumentError(
           'indices must be strictly ascending '
           '(got ${indices[i - 1]} then $idx)',
+        );
+      }
+      final val = values[i];
+      if (!val.isFinite || val == 0.0) {
+        throw ArgumentError.value(
+          val,
+          'values[$i]',
+          'must be finite and non-zero',
         );
       }
     }
@@ -265,3 +282,14 @@ SparseVector sparseVectorFromOwned(
   Uint32List indices,
   Float32List values,
 ) => SparseVector._raw(dimension, indices, values);
+
+/// Package-internal validating constructor that takes ownership of freshly
+/// decoded [indices] and [values] without copying them a second time.
+SparseVector sparseVectorValidatedOwned(
+  int dimension,
+  Uint32List indices,
+  Float32List values,
+) {
+  SparseVector._validate(dimension, indices, values);
+  return SparseVector._raw(dimension, indices, values);
+}

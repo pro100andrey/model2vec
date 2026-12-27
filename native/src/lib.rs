@@ -180,9 +180,10 @@ fn write_usize(out: *mut usize, value: usize) {
     }
 }
 
-/// Moves `v` into a caller-owned allocation and writes its pointer into
-/// `*out_data` (or null when empty). Released by `free_floats(ptr, v.len())`.
-fn alloc_floats(out_data: *mut *mut f32, v: Vec<f32>) {
+/// Moves `v` into a caller-owned allocation via `Box::into_raw` (avoiding
+/// Stacked Borrows invalidation from moving a `Box` after `as_mut_ptr`) and
+/// writes its pointer into `*out_data`, or null when empty.
+fn alloc_slice<T>(out_data: *mut *mut T, v: Vec<T>) {
     if out_data.is_null() {
         return; // v is dropped
     }
@@ -190,41 +191,27 @@ fn alloc_floats(out_data: *mut *mut f32, v: Vec<f32>) {
         unsafe { *out_data = std::ptr::null_mut() };
         return;
     }
-    let mut boxed = v.into_boxed_slice();
-    let ptr = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
+    let ptr = Box::into_raw(v.into_boxed_slice()) as *mut T;
     unsafe { *out_data = ptr };
 }
 
-/// Moves `v` into a caller-owned allocation and writes its pointer into
-/// `*out_data` (or null when empty). Released by `free_u32s(ptr, v.len())`.
-fn alloc_u32s(out_data: *mut *mut u32, v: Vec<u32>) {
-    if out_data.is_null() {
-        return; // v is dropped
-    }
-    if v.is_empty() {
-        unsafe { *out_data = std::ptr::null_mut() };
-        return;
-    }
-    let mut boxed = v.into_boxed_slice();
-    let ptr = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
-    unsafe { *out_data = ptr };
-}
-
+#[allow(clippy::too_many_arguments)]
 fn write_sparse_rows(
+    dim: usize,
     rows: SparseRows,
+    out_dim: *mut usize,
     out_indptr: *mut *mut u32,
     out_indptr_len: *mut usize,
     out_indices: *mut *mut u32,
     out_values: *mut *mut f32,
     out_nnz: *mut usize,
 ) {
+    write_usize(out_dim, dim);
     write_usize(out_indptr_len, rows.indptr.len());
     write_usize(out_nnz, rows.indices.len());
-    alloc_u32s(out_indptr, rows.indptr);
-    alloc_u32s(out_indices, rows.indices);
-    alloc_floats(out_values, rows.data);
+    alloc_slice(out_indptr, rows.indptr);
+    alloc_slice(out_indices, rows.indices);
+    alloc_slice(out_values, rows.data);
 }
 
 fn write_string(out: *mut *mut c_char, s: String) -> Result<(), FfiError> {
@@ -299,6 +286,7 @@ pub extern "C" fn init_embedder_from_bytes(
     model_len: usize,
     config_ptr: *const u8,
     config_len: usize,
+    normalize: i32, // -1: default, 0: false, 1: true
     quantize_int8: i32,
     out_error: *mut *mut c_char,
 ) -> i32 {
@@ -312,12 +300,17 @@ pub extern "C" fn init_embedder_from_bytes(
         let tokenizer_bytes = unsafe { std::slice::from_raw_parts(tokenizer_ptr, tokenizer_len) };
         let model_bytes = unsafe { std::slice::from_raw_parts(model_ptr, model_len) };
         let config_bytes = unsafe { std::slice::from_raw_parts(config_ptr, config_len) };
+        let norm = match normalize {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
 
-        let mut model = StaticModel::from_bytes(tokenizer_bytes, model_bytes, config_bytes, None)
+        let mut model = StaticModel::from_bytes(tokenizer_bytes, model_bytes, config_bytes, norm)
             .map_err(|e| {
                 FfiError::new(
                     CODE_INIT_FROM_BYTES_FAILED,
-                    format!("init from bytes failed: {e}"),
+                    format!("init from bytes failed: {e:#}"),
                 )
             })?;
 
@@ -330,6 +323,33 @@ pub extern "C" fn init_embedder_from_bytes(
             .map_err(|_| FfiError::new(CODE_LOCK_POISONED, "model lock poisoned"))?;
         *lock = Some(model);
         Ok(())
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn get_model_info(
+    out_dim: *mut i32,
+    out_vocab: *mut i32,
+    out_normalized: *mut i32,
+    out_quantized: *mut i32,
+    out_max_length: *mut i32,
+    out_median_token_length: *mut i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    run_ffi(out_error, || {
+        with_model(|m| {
+            write_i32(out_dim, m.dim() as i32);
+            write_i32(out_vocab, m.vocabulary_size() as i32);
+            write_i32(out_normalized, i32::from(m.is_normalized()));
+            write_i32(out_quantized, i32::from(m.is_quantized()));
+            write_i32(
+                out_max_length,
+                m.default_max_length().map(|n| n as i32).unwrap_or(-1),
+            );
+            write_i32(out_median_token_length, m.median_token_length() as i32);
+            Ok(())
+        })
     })
 }
 
@@ -441,10 +461,10 @@ pub extern "C" fn generate_embedding(
                 Some(max_length)
             };
             let embedding = model
-                .encode_flat(&[text_str], eff_max_len, 1)
-                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e}")))?;
+                .encode_flat(&[text_str], eff_max_len)
+                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e:#}")))?;
             write_usize(out_dim, embedding.len());
-            alloc_floats(out_data, embedding);
+            alloc_slice(out_data, embedding);
             Ok(())
         })
     })
@@ -456,7 +476,6 @@ pub extern "C" fn generate_batch_embeddings_advanced(
     texts_ptr: *const *const c_char,
     count: usize,
     max_length: usize,
-    batch_size: usize,
     out_data: *mut *mut f32,
     out_dim: *mut usize,
     out_count: *mut usize,
@@ -472,17 +491,20 @@ pub extern "C" fn generate_batch_embeddings_advanced(
                 Some(max_length)
             };
             let flat = model
-                .encode_flat(&texts, eff_max_len, batch_size)
-                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e}")))?;
-            if flat.len() != count * dim {
+                .encode_flat(&texts, eff_max_len)
+                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e:#}")))?;
+            let expected = count
+                .checked_mul(dim)
+                .ok_or_else(|| FfiError::new(CODE_EMPTY_RESULT, "batch output length overflow"))?;
+            if flat.len() != expected {
                 return Err(FfiError::new(
                     CODE_EMPTY_RESULT,
-                    format!("expected {} floats, got {}", count * dim, flat.len()),
+                    format!("expected {expected} floats, got {}", flat.len()),
                 ));
             }
             write_usize(out_dim, dim);
             write_usize(out_count, count);
-            alloc_floats(out_data, flat);
+            alloc_slice(out_data, flat);
             Ok(())
         })
     })
@@ -643,6 +665,7 @@ pub extern "C" fn encode_sparse_queries(
     count: usize,
     max_length: usize,
     norm_coefficient: f64,
+    out_dim: *mut usize,
     out_indptr: *mut *mut u32,
     out_indptr_len: *mut usize,
     out_indices: *mut *mut u32,
@@ -660,9 +683,11 @@ pub extern "C" fn encode_sparse_queries(
             };
             let rows = model
                 .encode_query(&texts, eff_max_len, opt_f64(norm_coefficient))
-                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e}")))?;
+                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e:#}")))?;
             write_sparse_rows(
+                model.dim(),
                 rows,
+                out_dim,
                 out_indptr,
                 out_indptr_len,
                 out_indices,
@@ -683,6 +708,7 @@ pub extern "C" fn encode_sparse_documents(
     k1: f64,
     length_exponent: f64,
     pool_exponent: f64,
+    out_dim: *mut usize,
     out_indptr: *mut *mut u32,
     out_indptr_len: *mut usize,
     out_indices: *mut *mut u32,
@@ -706,9 +732,11 @@ pub extern "C" fn encode_sparse_documents(
                     opt_f64(length_exponent),
                     opt_f64(pool_exponent),
                 )
-                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e}")))?;
+                .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e:#}")))?;
             write_sparse_rows(
+                model.dim(),
                 rows,
+                out_dim,
                 out_indptr,
                 out_indptr_len,
                 out_indices,
@@ -738,7 +766,7 @@ pub extern "C" fn free_floats(ptr: *mut f32, len: usize) {
         return;
     }
     unsafe {
-        let _ = Vec::from_raw_parts(ptr, len, len);
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
     }
 }
 
@@ -748,32 +776,46 @@ pub extern "C" fn free_u32s(ptr: *mut u32, len: usize) {
         return;
     }
     unsafe {
-        let _ = Vec::from_raw_parts(ptr, len, len);
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
     }
 }
 
-/// Writes the current load progress into the out-params. Never fails; any null
-/// out-param is skipped. `out_phase` is a load phase code (0 idle, 1 resolving,
-/// 2 downloading, 3 parsing, 4 done); the byte counts are 0 when unknown (before
-/// a download starts, on a cache hit, or for a local path).
+/// Writes the current dense load progress into the out-params. Never fails.
 #[no_mangle]
 pub extern "C" fn get_load_progress(
     out_phase: *mut i32,
     out_downloaded: *mut usize,
     out_total: *mut usize,
 ) {
-    let (phase, downloaded, total) = model::load_progress();
+    let (phase, downloaded, total) = model::DENSE_LOAD.snapshot();
     write_i32(out_phase, phase as i32);
     write_usize(out_downloaded, downloaded);
     write_usize(out_total, total);
 }
 
-/// Arms progress tracking for a new load. Call this on the polling side before
-/// starting the load so a previous load's terminal state isn't observed as the
-/// new one's. Never fails.
+/// Arms dense load progress tracking for a new load. Never fails.
 #[no_mangle]
 pub extern "C" fn reset_load_progress() {
-    model::begin_load();
+    model::DENSE_LOAD.begin();
+}
+
+/// Writes the current sparse load progress into the out-params. Never fails.
+#[no_mangle]
+pub extern "C" fn get_sparse_load_progress(
+    out_phase: *mut i32,
+    out_downloaded: *mut usize,
+    out_total: *mut usize,
+) {
+    let (phase, downloaded, total) = model::SPARSE_LOAD.snapshot();
+    write_i32(out_phase, phase as i32);
+    write_usize(out_downloaded, downloaded);
+    write_usize(out_total, total);
+}
+
+/// Arms sparse load progress tracking for a new load. Never fails.
+#[no_mangle]
+pub extern "C" fn reset_sparse_load_progress() {
+    model::SPARSE_LOAD.begin();
 }
 
 /// Returns 1 if a dense model is currently loaded, 0 otherwise. Never fails:

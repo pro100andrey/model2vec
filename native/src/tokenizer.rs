@@ -21,6 +21,14 @@ use unicode_normalization_alignments::UnicodeNormalization;
 use crate::piece_table::{self, PieceTable, KEY_BYTES};
 use crate::trie::{DoubleArrayTrie, NONE};
 
+/// Maximum supported WordPiece token ID.
+///
+/// Guards the flat reverse-lookup table allocation against OOM aborts on
+/// untrusted `tokenizer.json`, keeps IDs positive in `i32` (for the
+/// single-byte fast path) and 32-bit `usize`, and never collides with
+/// `DoubleArrayTrie::NONE` (`u32::MAX`).
+pub(crate) const MAX_TOKEN_ID: u32 = 4_194_303;
+
 thread_local! {
     static NORMALIZED: RefCell<String> = const { RefCell::new(String::new()) };
 }
@@ -166,6 +174,11 @@ impl<'de> Visitor<'de> for VocabVisitor<'_> {
         let mut order = 0_u32;
         while let Some((off, len)) = map.next_key_seed(PushStr(&mut self.0.arena))? {
             let id: u32 = map.next_value()?;
+            if id > MAX_TOKEN_ID {
+                return Err(serde::de::Error::custom(format!(
+                    "vocabulary token ID {id} exceeds maximum supported {MAX_TOKEN_ID}"
+                )));
+            }
             self.0.entries.push((off, len, id, order));
             order = order.wrapping_add(1);
         }
@@ -190,6 +203,9 @@ pub struct FastWordPiece {
     fixed_length: Option<usize>,
     added_tokens: DoubleArrayTrie,
     added_token_first_bytes: [bool; 256],
+    norm_added_tokens: DoubleArrayTrie,
+    norm_added_first_bytes: [bool; 256],
+    has_norm_added: bool,
     rev_offsets: Box<[u32]>,
     rev_bytes: Box<[u8]>,
     id_bound: usize,
@@ -239,6 +255,12 @@ impl FastWordPiece {
             .handle_chinese_chars
             .ok_or_else(|| anyhow!("BertNormalizer is missing handle_chinese_chars"))?;
         let strip_accents = norm.strip_accents.unwrap_or(lowercase);
+        let bert_flags = BertFlags {
+            clean_text,
+            handle_chinese_chars,
+            strip_accents,
+            lowercase,
+        };
 
         let raw_vocab = model
             .vocab
@@ -257,20 +279,32 @@ impl FastWordPiece {
             .max_input_chars_per_word
             .ok_or_else(|| anyhow!("WordPiece model is missing max_input_chars_per_word"))?;
 
-        // Added tokens follow Hugging Face `AddedVocabulary::add_tokens` ID rules.
-        let vocab_size = vocab.entries.len() as u32;
+        // Added tokens follow Hugging Face `AddedVocabulary::add_tokens` ID rules:
+        // empty tokens are skipped, duplicates are ignored in order, and new IDs
+        // count up from `vocab_size` without jumping over sparse base vocab IDs.
+        let vocab_size =
+            u32::try_from(vocab.entries.len()).context("vocabulary size exceeds u32::MAX")?;
+        let mut next_id = vocab_size;
         let mut added_entries: Vec<(u32, u32, u32)> = Vec::with_capacity(json.added_tokens.len());
-        let mut added_ranges_for_seen: Vec<(u32, u32)> = Vec::with_capacity(json.added_tokens.len());
-        let mut max_added: Option<u32> = None;
+        let mut raw_added_entries: Vec<(u32, u32, u32)> = Vec::new();
+        let mut norm_added_entries: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut seen_added: HashSet<Vec<u8>> = HashSet::with_capacity(json.added_tokens.len());
+        let mut norm_buf = String::new();
 
         for t in json.added_tokens {
-            if t.content.is_empty() || t.normalized || t.single_word || t.lstrip || t.rstrip {
+            if t.content.is_empty() {
+                continue;
+            }
+            if t.single_word || t.lstrip || t.rstrip {
                 bail!(
-                    "unsupported added_token flags on {:?} (expected non-empty literal raw token)",
+                    "unsupported added_token flags on {:?} (single_word/lstrip/rstrip are not supported)",
                     t.content
                 );
             }
             let content_bytes = t.content.as_bytes();
+            if !seen_added.insert(content_bytes.to_vec()) {
+                continue;
+            }
             let (off, len) = match vocab.entries.binary_search_by(|e| {
                 vocab.arena[e.0 as usize..(e.0 + e.1) as usize].cmp(content_bytes)
             }) {
@@ -289,26 +323,32 @@ impl FastWordPiece {
             };
             let id = match vocab.get(content_bytes) {
                 Some(id) => id,
-                None => match max_added {
-                    Some(max) if max >= vocab_size || vocab_size == 0 => max
+                None => {
+                    let assigned = next_id;
+                    next_id = next_id
                         .checked_add(1)
-                        .ok_or_else(|| anyhow!("added token id overflow"))?,
-                    _ => vocab_size,
-                },
+                        .ok_or_else(|| anyhow!("added token id overflow"))?;
+                    assigned
+                }
             };
-            max_added = Some(max_added.map_or(id, |max| max.max(id)));
+            if id > MAX_TOKEN_ID {
+                bail!(
+                    "added_token {:?} ID {id} exceeds maximum supported {MAX_TOKEN_ID}",
+                    t.content
+                );
+            }
             added_entries.push((off, len, id));
-            added_ranges_for_seen.push((off, len));
-        }
-
-        // Reject duplicate added tokens without allocating per-token Strings.
-        let mut seen = HashSet::with_capacity(added_ranges_for_seen.len());
-        for (off, len) in added_ranges_for_seen {
-            if !seen.insert(vocab.slice(off, len)) {
-                bail!("duplicate added_token {:?}", std::str::from_utf8(vocab.slice(off, len)));
+            if t.normalized {
+                norm_buf.clear();
+                bert_flags.normalize_full(&t.content, &mut norm_buf);
+                if !norm_buf.is_empty() {
+                    norm_added_entries.push((norm_buf.as_bytes().to_vec(), id));
+                }
+            } else {
+                raw_added_entries.push((off, len, id));
             }
         }
-        drop(seen);
+        drop(seen_added);
 
         let id_bound = vocab
             .entries
@@ -364,15 +404,29 @@ impl FastWordPiece {
         }
 
         let mut added_token_first_bytes = [false; 256];
-        for &(off, len, _) in &added_entries {
+        for &(off, len, _) in &raw_added_entries {
             if len > 0 {
                 added_token_first_bytes[vocab.arena[off as usize] as usize] = true;
             }
         }
         let added_trie = DoubleArrayTrie::build(
-            added_entries
+            raw_added_entries
                 .iter()
                 .map(|&(off, len, id)| (vocab.slice(off, len), id))
+                .collect(),
+        );
+
+        let has_norm_added = !norm_added_entries.is_empty();
+        let mut norm_added_first_bytes = [false; 256];
+        for (bytes, _) in &norm_added_entries {
+            if let Some(&first) = bytes.first() {
+                norm_added_first_bytes[first as usize] = true;
+            }
+        }
+        let norm_added_trie = DoubleArrayTrie::build(
+            norm_added_entries
+                .iter()
+                .map(|(bytes, id)| (bytes.as_slice(), *id))
                 .collect(),
         );
 
@@ -432,15 +486,13 @@ impl FastWordPiece {
             single_byte,
             unk_id: Some(unk_id),
             max_input_chars_per_word,
-            norm: BertFlags {
-                clean_text,
-                handle_chinese_chars,
-                strip_accents,
-                lowercase,
-            },
+            norm: bert_flags,
             fixed_length,
             added_tokens: added_trie,
             added_token_first_bytes,
+            norm_added_tokens: norm_added_trie,
+            norm_added_first_bytes,
+            has_norm_added,
             rev_offsets: rev_offsets.into_boxed_slice(),
             rev_bytes: rev_bytes.into_boxed_slice(),
             id_bound,
@@ -482,6 +534,9 @@ impl FastWordPiece {
         NORMALIZED.with(|cell| {
             let mut scratch = cell.borrow_mut();
             self.encode_ids_with(text, out, &mut scratch);
+            if scratch.capacity() > 64 * 1024 {
+                scratch.shrink_to(64 * 1024);
+            }
         });
     }
 
@@ -508,6 +563,29 @@ impl FastWordPiece {
 
     fn encode_span(&self, span: &str, out: &mut Vec<u32>, normalized: &mut String) {
         if span.is_empty() {
+            return;
+        }
+        if self.has_norm_added {
+            normalized.clear();
+            self.norm.normalize_full(span, normalized);
+            let bytes = normalized.as_bytes();
+            let mut start = 0;
+            let mut i = 0;
+            while i < normalized.len() {
+                let hit = self.norm_added_first_bytes[bytes[i] as usize]
+                    .then(|| self.norm_added_tokens.longest_prefix(0, &bytes[i..]))
+                    .flatten();
+                match hit {
+                    Some((id, len)) => {
+                        self.encode_normalized(&normalized[start..i], out);
+                        out.push(id);
+                        i += len;
+                        start = i;
+                    }
+                    None => i += normalized[i..].chars().next().map_or(1, char::len_utf8),
+                }
+            }
+            self.encode_normalized(&normalized[start..], out);
             return;
         }
         let mut rest = span;
@@ -757,15 +835,55 @@ impl FastWordPiece {
                 }
                 self.norm.normalize_ascii(run, out);
             } else {
-                self.normalize_unicode(run, out);
+                self.norm.normalize_unicode(run, out);
             }
             start = end;
         }
         bytes.len()
     }
+}
+
+fn median_from_lengths(lens: &mut [usize]) -> usize {
+    lens.sort_unstable();
+    let mid = lens.len() / 2;
+    match lens.len() {
+        0 => 1,
+        n if n % 2 == 1 => lens[mid].max(1),
+        _ => ((lens[mid - 1] + lens[mid]) / 2).max(1),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BertFlags {
+    clean_text: bool,
+    handle_chinese_chars: bool,
+    strip_accents: bool,
+    lowercase: bool,
+}
+
+impl BertFlags {
+    fn normalize_full(&self, input: &str, out: &mut String) {
+        out.reserve(input.len());
+        let bytes = input.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let plain = is_plain_ascii(bytes[start]);
+            let end = bytes[start..]
+                .iter()
+                .position(|&b| is_plain_ascii(b) != plain)
+                .map_or(bytes.len(), |n| start + n);
+            let run = &input[start..end];
+            if plain {
+                self.normalize_ascii(run, out);
+            } else {
+                self.normalize_unicode(run, out);
+            }
+            start = end;
+        }
+    }
 
     fn normalize_unicode(&self, input: &str, out: &mut String) {
-        let classes = self.norm.char_classes();
+        let classes = self.char_classes();
         let mut rest = input;
         while let Some(first) = rest.chars().next() {
             let class = classes.get(first as usize).copied().unwrap_or(OTHER);
@@ -784,32 +902,12 @@ impl FastWordPiece {
                         out.push(' ');
                     }
                 }
-                _ => self.norm.normalize_other(run, out),
+                _ => self.normalize_other(run, out),
             }
             rest = tail;
         }
     }
-}
 
-fn median_from_lengths(lens: &mut [usize]) -> usize {
-    lens.sort_unstable();
-    let mid = lens.len() / 2;
-    match lens.len() {
-        0 => 1,
-        n if n % 2 == 1 => lens[mid],
-        _ => (lens[mid - 1] + lens[mid]) / 2,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BertFlags {
-    clean_text: bool,
-    handle_chinese_chars: bool,
-    strip_accents: bool,
-    lowercase: bool,
-}
-
-impl BertFlags {
     fn normalize_ascii(&self, input: &str, out: &mut String) {
         out.reserve(input.len());
         for &orig in input.as_bytes() {
@@ -1212,5 +1310,75 @@ mod tests {
         }"#;
         let err = FastWordPiece::from_json_bytes(unigram.as_bytes()).unwrap_err();
         assert!(err.to_string().contains("unsupported legacy tokenizer"), "{err}");
+    }
+
+    #[test]
+    fn rejects_excessive_token_id_without_oom() {
+        let json = r###"{
+            "version": "1.0",
+            "added_tokens": [],
+            "normalizer": {"type": "BertNormalizer", "clean_text": true, "handle_chinese_chars": true, "strip_accents": true, "lowercase": true},
+            "pre_tokenizer": {"type": "BertPreTokenizer"},
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"[UNK]": 0, "huge": 4294967295}
+            }
+        }"###;
+        let err = FastWordPiece::from_json_bytes(json.as_bytes()).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("maximum supported"), "{chain}");
+    }
+
+    #[test]
+    fn added_tokens_parity_next_id_empty_duplicates_and_normalized() {
+        let json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 10, "content": "hello", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 10, "content": "hello", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false},
+                {"id": 2, "content": "Café", "single_word": false, "lstrip": false, "rstrip": false, "normalized": true, "special": false}
+            ],
+            "normalizer": {
+                "type": "BertNormalizer",
+                "clean_text": true,
+                "handle_chinese_chars": true,
+                "strip_accents": null,
+                "lowercase": true
+            },
+            "pre_tokenizer": {"type": "BertPreTokenizer"},
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"[UNK]": 0, "hello": 10}
+            }
+        })
+        .to_string();
+
+        let tok = FastWordPiece::from_json_bytes(json.as_bytes()).unwrap();
+        let mut ids = Vec::new();
+        // `vocab_size` is 2 even though `hello` has ID 10, so new added token
+        // `Café` receives ID 2 (matching HF `AddedVocabulary::add_tokens`).
+        // With `strip_accents: null` defaulting to `lowercase: true`, both
+        // `CAFÉ` and `cafe` normalize to `cafe` and match ID 2.
+        tok.encode_ids_into("hello CAFÉ cafe", &mut ids);
+        assert_eq!(ids, vec![10, 2, 2]);
+        assert_eq!(tok.id_to_token(2), "Café");
+    }
+
+    #[test]
+    fn normalizes_mixed_unicode_and_long_ascii_resume() {
+        let tok = FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
+        let input = "Cafe\u{0301}\u{200b}\u{fffd} 👋 \u{20000} hello world hello world hello world hello world";
+        let tokens = tok.tokenize_strings(input);
+        assert_eq!(tokens[0], "cafe");
+        assert!(tokens.contains(&"hello"));
+        assert!(tokens.contains(&"world"));
+        assert_eq!(tokens.iter().filter(|&&t| t == "hello").count(), 4);
     }
 }

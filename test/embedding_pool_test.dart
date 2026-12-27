@@ -144,5 +144,27 @@ void main() {
         throwsA(isA<Model2VecException>()),
       );
     });
+
+    test(
+      'validates maxLength synchronously before sending to workers',
+      () async {
+        final pool = await EmbeddingPool.start(
+          size: 1,
+          entryPoint: echoEntryPoint,
+        );
+        addTearDown(pool.close);
+
+        expect(
+          () => pool.embedBatch(['a'], maxLength: 0),
+          throwsArgumentError,
+        );
+        expect(
+          () => pool.embedBatches([
+            ['a'],
+          ], maxLength: -1),
+          throwsArgumentError,
+        );
+      },
+    );
   });
 }
