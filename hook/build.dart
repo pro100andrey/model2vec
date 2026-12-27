@@ -316,8 +316,10 @@ Map<String, String> _getBuildEnvVars(CodeConfig codeConfig) {
 
   if (targetOS == OS.macOS) {
     try {
-      env['MACOSX_DEPLOYMENT_TARGET'] = codeConfig.macOS.targetVersion
-          .toString();
+      // Its replacement needs code_assets 2.2, and 1.2.1 is still supported.
+      // ignore: deprecated_member_use
+      final version = codeConfig.macOS.targetVersion;
+      env['MACOSX_DEPLOYMENT_TARGET'] = '$version';
     } on Object catch (_) {}
 
     if (Platform.isMacOS) {
@@ -333,8 +335,10 @@ Map<String, String> _getBuildEnvVars(CodeConfig codeConfig) {
 
   if (targetOS == .iOS) {
     try {
-      env['IPHONEOS_DEPLOYMENT_TARGET'] = codeConfig.iOS.targetVersion
-          .toString();
+      // See above.
+      // ignore: deprecated_member_use
+      final version = codeConfig.iOS.targetVersion;
+      env['IPHONEOS_DEPLOYMENT_TARGET'] = '$version';
     } on Object catch (_) {}
   }
 
