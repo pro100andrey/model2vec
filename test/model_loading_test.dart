@@ -241,6 +241,7 @@ void main() {
     });
 
     test('the metadata getters agree with modelInfo', () {
+      expect(Model2Vec.dimension, testModelDim);
       expect(Model2Vec.embeddingDimension, testModelDim);
       expect(Model2Vec.vocabularySize, testModelVocabSize);
       expect(Model2Vec.isNormalized, isTrue);

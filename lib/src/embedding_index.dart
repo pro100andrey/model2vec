@@ -292,8 +292,12 @@ class EmbeddingIndex {
     }
 
     final hasPayloads = version >= 2;
-    final quantized = data.getUint8(o) == 1;
+    final flags = data.getUint8(o);
     o += 1;
+    if (flags != 0 && flags != 1) {
+      throw ArgumentError('corrupt EmbeddingIndex blob: invalid flags $flags');
+    }
+    final quantized = flags == 1;
     final dim = data.getUint32(o, .little);
     o += 4;
     final count = data.getUint32(o, .little);
@@ -305,6 +309,16 @@ class EmbeddingIndex {
     // vector elements, so these bounds hold for any valid blob.
     final elemSize = quantized ? 1 : 4;
     final remaining = bytes.length - o;
+    if (count > 0 && dim == 0) {
+      throw ArgumentError(
+        'corrupt EmbeddingIndex blob: non-empty index has dim=0',
+      );
+    }
+    if (count == 0 && dim != 0) {
+      throw ArgumentError(
+        'corrupt EmbeddingIndex blob: empty index has non-zero dim=$dim',
+      );
+    }
     if (dim * elemSize > remaining ||
         (count > 0 && count > remaining ~/ (4 + dim * elemSize))) {
       throw ArgumentError(
@@ -317,8 +331,16 @@ class EmbeddingIndex {
     for (var e = 0; e < count; e++) {
       final idLen = data.getUint32(o, .little);
       o += 4;
-      final id = utf8.decode(bytes.sublist(o, o + idLen));
+      if (idLen > bytes.length - o) {
+        throw ArgumentError(
+          'corrupt EmbeddingIndex blob: idLen=$idLen truncated',
+        );
+      }
+      final id = utf8.decode(Uint8List.sublistView(bytes, o, o + idLen));
       o += idLen;
+      if (index._store.containsKey(id)) {
+        throw ArgumentError('corrupt EmbeddingIndex blob: duplicate id "$id"');
+      }
       final Object vector;
       if (quantized) {
         final q = Int8List(dim);
@@ -341,12 +363,25 @@ class EmbeddingIndex {
         final payloadLen = data.getUint32(o, .little);
         o += 4;
         if (payloadLen != _noPayload) {
-          payload = utf8.decode(bytes.sublist(o, o + payloadLen));
+          if (payloadLen > bytes.length - o) {
+            throw ArgumentError(
+              'corrupt EmbeddingIndex blob: payloadLen=$payloadLen truncated',
+            );
+          }
+          payload = utf8.decode(
+            Uint8List.sublistView(bytes, o, o + payloadLen),
+          );
           o += payloadLen;
         }
       }
 
       index._store[id] = (vector: vector, payload: payload);
+    }
+
+    if (o != bytes.length) {
+      throw ArgumentError(
+        'corrupt EmbeddingIndex blob: ${bytes.length - o} trailing bytes',
+      );
     }
 
     index._dimension = count > 0 ? dim : null;

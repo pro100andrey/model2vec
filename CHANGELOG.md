@@ -54,6 +54,16 @@ zero-copy `mmap` engine (`FastWordPiece`).
     token returns `HTTP 401` on a public repo, and preserve the full error chain
     (`{e:#}`).
 
+### Migrating from 2.x to 3.0.0
+
+| 2.x | 3.0.0 |
+| --- | ----- |
+| `potion-*` / `F16` / `weights`+`mapping` models | `minishlab/blink-8M`, `blink-multilingual-64M`, `blink-code-16M` (and `-int8` variants) |
+| `maxLength: 512` (non-nullable default) | `maxLength: null` (defaults to `config.json`, e.g. `8192` on Blink, `2048` on Shimmer) |
+| Dense-only retrieval | Dense `Model2Vec` + `EmbeddingIndex` and sparse `SparseModel2Vec` + `SparseIndex` side-by-side |
+| Float-only native weights | Native `int8` weights (`blink-*-int8`) or `loadModel(..., quantizeInt8: true)` |
+| `Model2Vec.embeddingDimension` | `Model2Vec.dimension` (alias) or `Model2Vec.embeddingDimension` |
+
 # 2.0.4
 
 Lets dependents move to `code_assets` 2. No code changed; the build hook works

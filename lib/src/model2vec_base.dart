@@ -33,6 +33,12 @@ abstract final class Model2Vec {
   /// Throws a [Model2VecException] if no model has been initialized yet.
   static int get embeddingDimension => _readInt(native.get_embedding_dimension);
 
+  /// Alias for [embeddingDimension], matching `SparseModel2Vec.dimension` and
+  /// [ModelInfo.dimension].
+  ///
+  /// Throws a [Model2VecException] if no model has been initialized yet.
+  static int get dimension => embeddingDimension;
+
   /// Returns the total number of unique tokens in the model's vocabulary.
   ///
   /// Throws a [Model2VecException] if no model has been initialized yet.

@@ -11,16 +11,20 @@ final class SparseVector {
   /// Throws [ArgumentError] if [dimension] is not in `1..2147483647`, the array
   /// lengths differ, any index is out of `[0, dimension)`, [indices] are not
   /// strictly ascending, or any value is non-finite or zero.
-  SparseVector({
-    required this.dimension,
+  factory SparseVector({
+    required int dimension,
     required Uint32List indices,
     required Float32List values,
-  }) : indices = Uint32List.fromList(indices),
-       values = Float32List.fromList(values) {
-    _validate(dimension, this.indices, this.values);
+  }) {
+    final idxCopy = Uint32List.fromList(indices);
+    final valCopy = Float32List.fromList(values);
+    _validate(dimension, idxCopy, valCopy);
+    return SparseVector._raw(dimension, idxCopy, valCopy);
   }
 
-  SparseVector._raw(this.dimension, this.indices, this.values);
+  SparseVector._raw(this.dimension, Uint32List indices, Float32List values)
+    : indices = indices.asUnmodifiableView(),
+      values = values.asUnmodifiableView();
 
   /// Builds a [SparseVector] from a map of `tokenId -> weight`.
   ///

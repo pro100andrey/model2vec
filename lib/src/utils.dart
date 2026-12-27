@@ -249,17 +249,23 @@ final class Model2VecUtils {
 
   /// Serializes a [Float32List] to a Base64 string for easy storage.
   static String toBase64(Float32List vector) =>
-      base64Encode(vector.buffer.asUint8List());
+      base64Encode(Uint8List.sublistView(vector));
 
   /// Deserializes a [Float32List] from a Base64 string.
   static Float32List fromBase64(String base64String) {
     final bytes = base64Decode(base64String);
-    final buffer = bytes.buffer;
-
+    if (bytes.lengthInBytes % Float32List.bytesPerElement != 0) {
+      throw FormatException(
+        'Invalid Float32List byte length: ${bytes.lengthInBytes}',
+      );
+    }
+    final aligned = bytes.offsetInBytes % Float32List.bytesPerElement == 0
+        ? bytes
+        : Uint8List.fromList(bytes);
     return .view(
-      buffer,
-      bytes.offsetInBytes,
-      bytes.lengthInBytes ~/ Float32List.bytesPerElement,
+      aligned.buffer,
+      aligned.offsetInBytes,
+      aligned.lengthInBytes ~/ Float32List.bytesPerElement,
     );
   }
 

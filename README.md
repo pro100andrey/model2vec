@@ -251,8 +251,8 @@ The essentials:
 `generateEmbedding` · `generateBatchEmbeddings` · `generateEmbeddingAsync` ·
 `generateBatchEmbeddingsAsync` · `generateEmbeddingStream` · `tokenize` ·
 `isInitialized` · `isQuantized` · `defaultMaxLength` · `modelInfo` ·
-`unloadModel` · `recommendedModels` · `embeddingDimension` · `vocabularySize` ·
-`isNormalized` · `medianTokenLength`.
+`unloadModel` · `recommendedModels` · `dimension` · `embeddingDimension` ·
+`vocabularySize` · `isNormalized` · `medianTokenLength`.
 
 **`SparseModel2Vec`** — `loadModel` · `loadModelAdvanced` ·
 `loadModelFromBytes` · `loadModelAsync` · `loadModelAdvancedAsync` ·

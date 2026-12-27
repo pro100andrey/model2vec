@@ -162,5 +162,11 @@ void main() {
         throwsArgumentError,
       );
     });
+
+    test('exposes unmodifiable views for indices and values', () {
+      final v = SparseVector.fromMap(10, {1: 2.0, 5: 3.0});
+      expect(() => v.indices[0] = 0, throwsUnsupportedError);
+      expect(() => v.values[0] = 99.0, throwsUnsupportedError);
+    });
   });
 }

@@ -285,6 +285,7 @@ impl FastWordPiece {
         let vocab_size =
             u32::try_from(vocab.entries.len()).context("vocabulary size exceeds u32::MAX")?;
         let mut next_id = vocab_size;
+        let mut used_ids: Option<HashSet<u32>> = None;
         let mut added_entries: Vec<(u32, u32, u32)> = Vec::with_capacity(json.added_tokens.len());
         let mut raw_added_entries: Vec<(u32, u32, u32)> = Vec::new();
         let mut norm_added_entries: Vec<(Vec<u8>, u32)> = Vec::new();
@@ -324,7 +325,15 @@ impl FastWordPiece {
             let id = match vocab.get(content_bytes) {
                 Some(id) => id,
                 None => {
+                    let used = used_ids
+                        .get_or_insert_with(|| vocab.entries.iter().map(|e| e.2).collect());
+                    while used.contains(&next_id) {
+                        next_id = next_id
+                            .checked_add(1)
+                            .ok_or_else(|| anyhow!("added token id overflow"))?;
+                    }
                     let assigned = next_id;
+                    used.insert(assigned);
                     next_id = next_id
                         .checked_add(1)
                         .ok_or_else(|| anyhow!("added token id overflow"))?;
@@ -1380,5 +1389,38 @@ mod tests {
         assert!(tokens.contains(&"hello"));
         assert!(tokens.contains(&"world"));
         assert_eq!(tokens.iter().filter(|&&t| t == "hello").count(), 4);
+    }
+
+    #[test]
+    fn added_tokens_skip_colliding_non_contiguous_vocab_ids() {
+        let json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "world", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": false}
+            ],
+            "normalizer": {
+                "type": "BertNormalizer",
+                "clean_text": true,
+                "handle_chinese_chars": true,
+                "strip_accents": true,
+                "lowercase": true
+            },
+            "pre_tokenizer": {"type": "BertPreTokenizer"},
+            "model": {
+                "type": "WordPiece",
+                "unk_token": "[UNK]",
+                "continuing_subword_prefix": "##",
+                "max_input_chars_per_word": 100,
+                "vocab": {"[UNK]": 0, "hello": 2}
+            }
+        })
+        .to_string();
+
+        let tok = FastWordPiece::from_json_bytes(json.as_bytes()).unwrap();
+        let mut ids = Vec::new();
+        tok.encode_ids_into("hello world", &mut ids);
+        assert_eq!(ids, vec![2, 3]);
+        assert_eq!(tok.id_to_token(2), "hello");
+        assert_eq!(tok.id_to_token(3), "world");
     }
 }

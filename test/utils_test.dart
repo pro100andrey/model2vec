@@ -364,6 +364,22 @@ void main() {
           expect(restored[i], equals(vector[i]));
         }
       });
+
+      test('encodes only the slice for a Float32List sublistView', () {
+        final full = Float32List.fromList([1.0, 2.0, 3.0, 4.0]);
+        final view = Float32List.sublistView(full, 1, 3);
+        final restored = Model2VecUtils.fromBase64(
+          Model2VecUtils.toBase64(view),
+        );
+        expect(restored, orderedEquals([2.0, 3.0]));
+      });
+
+      test('fromBase64 rejects non-multiple-of-4 byte lengths', () {
+        expect(
+          () => Model2VecUtils.fromBase64('AQID'), // 3 bytes
+          throwsFormatException,
+        );
+      });
     });
 
     group('pairwiseSimilarity', () {

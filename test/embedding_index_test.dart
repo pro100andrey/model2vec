@@ -189,6 +189,40 @@ void main() {
       expect(() => EmbeddingIndex.fromBytes(blob), throwsArgumentError);
     });
 
+    test(
+      'fromBytes rejects invalid flags, trailing bytes, dim=0, and dups',
+      () {
+        final valid = (EmbeddingIndex()..add('a', _v([1, 2]))).toBytes();
+
+        // Invalid flags byte.
+        final badFlags = Uint8List.fromList(valid)..[5] = 2;
+        expect(() => EmbeddingIndex.fromBytes(badFlags), throwsArgumentError);
+
+        // Trailing garbage byte.
+        final trailing = Uint8List(valid.length + 1)
+          ..setRange(0, valid.length, valid);
+        expect(() => EmbeddingIndex.fromBytes(trailing), throwsArgumentError);
+
+        // Empty index with non-zero dimension.
+        final badEmpty = EmbeddingIndex().toBytes();
+        ByteData.sublistView(badEmpty).setUint32(6, 4, .little);
+        expect(() => EmbeddingIndex.fromBytes(badEmpty), throwsArgumentError);
+
+        // Duplicate entry id.
+        final entryBytes = valid.sublist(14);
+        final dup = Uint8List(14 + entryBytes.length * 2)
+          ..setRange(0, 14, valid)
+          ..setRange(14, 14 + entryBytes.length, entryBytes)
+          ..setRange(
+            14 + entryBytes.length,
+            14 + entryBytes.length * 2,
+            entryBytes,
+          );
+        ByteData.sublistView(dup).setUint32(10, 2, .little);
+        expect(() => EmbeddingIndex.fromBytes(dup), throwsArgumentError);
+      },
+    );
+
     test('removing the last entry resets the dimension to null', () {
       final index = EmbeddingIndex()..add('a', _v([1, 2, 3]));
       expect(index.dimension, 3);
