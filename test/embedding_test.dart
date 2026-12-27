@@ -40,6 +40,25 @@ void main() {
       final vector = Model2Vec.generateEmbedding('');
       expect(vector.length, testModelDim);
     });
+
+    test('reads past a NUL character', () {
+      final vector = Model2Vec.generateEmbedding('hello\u0000world');
+      expect(vector, isNot(Model2Vec.generateEmbedding('hello')));
+      expect(vector, Model2Vec.generateEmbedding('helloworld'));
+      expect(Model2Vec.tokenize('hello\u0000 world'), ['hello', 'world']);
+    });
+
+    test('maxLength keeps the first tokens', () {
+      const text = 'hello world again and again';
+      expect(
+        Model2Vec.generateEmbedding(text, maxLength: 2),
+        Model2Vec.generateEmbedding('hello world'),
+      );
+      expect(
+        Model2Vec.generateEmbedding(text, maxLength: 100),
+        Model2Vec.generateEmbedding(text),
+      );
+    });
   });
 
   group('generateBatchEmbeddings', () {

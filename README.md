@@ -16,7 +16,7 @@ with no server, no Python, and no network after the model is cached.
 - **Hugging Face models** — load any Blink (dense) or Shimmer (sparse) model by id (auto-download + cache), a local directory, or raw bytes.
 - **Scales** — batch embedding (Rust SIMD), background isolates, a streaming API for millions of rows, and a worker pool across CPU cores.
 - **Built-in retrieval** — an on-device `EmbeddingIndex` (cosine search, int8 quantization, disk persistence), `SparseModel2Vec` / `SparseIndex` (Shimmer sparse lexical retrieval for hybrid search), plus vector math (cosine, MMR, pooling, quantization).
-- **Native Assets** — the Rust library builds automatically on `pub get`; nothing to link, bundle, or ship.
+- **Native Assets** — the Rust library builds automatically on the first run, build or test; nothing to link, bundle, or ship.
 
 ## Installation
 
@@ -43,7 +43,7 @@ void main() {
   final a = Model2Vec.generateEmbedding('I love programming in Dart');
   final b = Model2Vec.generateEmbedding('Dart is a great language');
 
-  print(Model2VecUtils.cosineSimilarity(a, b)); // ~0.8 — semantically close
+  print(Model2VecUtils.cosineSimilarity(a, b)); // ~0.52 — related
 }
 ```
 
@@ -55,8 +55,9 @@ void main() {
   `Model2Vec.boot(...)` / `Model2Vec(lib)` (resolution is automatic), and read
   `Model2Vec.recommendedModels` instead of `getRecommendedModels()`.
 - From 2.x: first-generation models were removed in favor of **Blink** (dense)
-  and **Shimmer** (sparse); `maxLength` is now `int?` (defaulting to
-  `config.json`). Full list in the [CHANGELOG](CHANGELOG.md).
+  and **Shimmer** (sparse), so stored embeddings must be recomputed;
+  `maxLength` is now `int?` (defaulting to `config.json`). Full list in the
+  [CHANGELOG](CHANGELOG.md).
 
 ## Models
 
@@ -92,7 +93,8 @@ Runnable versions of everything below live in [`example/`](example/).
 // Single vector
 final v = Model2Vec.generateEmbedding('Hello world');
 
-// Batch — one native call, SIMD across the batch. maxLength truncates long input.
+// Batch — one native call, parallel across CPU cores. maxLength truncates long
+// input, exactly like the Python library.
 final batch = Model2Vec.generateBatchEmbeddings(
   ['Dart', 'Rust', 'Flutter'],
   maxLength: 256,
@@ -119,6 +121,10 @@ await for (final v in vectors) {
 The first load of a model downloads tens to hundreds of MB. `loadModelAsync` runs
 it on a background isolate; because the native model is a single process-global, it
 becomes visible to every isolate once loaded.
+
+Weights are memory-mapped, so leave the files of a loaded model alone:
+overwriting or truncating them can crash the process. To update a local model,
+write it to a new directory or call `unloadModel` first.
 
 ```dart
 await Model2Vec.loadModelAsync('minishlab/blink-8M-int8');
@@ -275,21 +281,25 @@ embedding), `chunkText` (overlapping chunker), `ModelInfo`, `LoadProgress` /
 
 ## Performance
 
-Measured in isolated subprocesses on Linux against the release LTO native
-library (`libm2v_ffi.so`, 3.6 MB pure Rust), warm OS cache, best of 2 runs
-(absolute numbers vary by machine):
+Measured on Linux (Ryzen 9 3900X) with a warm OS cache. Load time and private
+memory are the best of five fresh processes; the timings are the best of three
+runs of [`benchmark/`](benchmark/embedding_benchmark.dart). Absolute numbers
+vary by machine:
 
 | Model | Load (cached) | Δ `RssAnon` (RAM) | Single | Batch of 32 |
 | ----- | ------------- | ----------------- | ------ | ----------- |
-| `blink-8M-int8` *(native int8 mmap)* | 26.5 ms | 7.0 MB | 6.1 μs | 0.28 ms |
-| `blink-8M` *(f32 mmap)* | 24.4 ms | 7.0 MB | 5.3 μs | 0.22 ms |
-| `blink-8M` *(`quantizeInt8: true`)* | 93.9 ms | 14.3 MB | 6.7 μs | 0.11 ms |
-| `shimmer` *(sparse mmap)* | 27.9 ms | 7.2 MB | 11.1 μs (query) / 17.8 μs (doc) | 0.11 ms |
+| `blink-8M-int8` *(native int8 mmap)* | 7.7 ms | 2.0 MB | 2.8 μs | 0.14 ms |
+| `blink-8M` *(f32 mmap)* | 7.6 ms | 2.0 MB | 2.9 μs | 0.10 ms |
+| `blink-8M` *(`quantizeInt8: true`)* | 76 ms | 9.3 MB | 3.2 μs | 0.11 ms |
+| `shimmer` *(sparse mmap)* | 8.4 ms | 2.2 MB | 5.3 μs (query) | 0.24 ms (docs) |
 
-Model weights are memory-mapped zero-copy (`mmap`) and demand-paged by the OS,
-so private heap memory stays flat around ~7 MB for 8M models even for float32
-tables; `similaritySearchWithScores` over 100,000 vectors takes **< 100 ms** in
-pure Dart.
+The multilingual models have a much larger vocabulary and take 0.1–0.2 s to
+load. Model weights are memory-mapped zero-copy (`mmap`) and demand-paged by the
+OS, so private memory holds little more than the tokenizer.
+
+In pure Dart, searching 50,000 vectors of 256 dimensions takes about 10 ms with
+`EmbeddingIndex` (about 25 ms when `quantized`) and 20 ms with
+`similaritySearchWithScores`.
 
 ## Deployment
 
@@ -325,6 +335,7 @@ Before pushing, mirror the CI checks
 ```bash
 dart format .
 dart analyze --fatal-infos
+(cd native && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test)
 dart test
 ```
 

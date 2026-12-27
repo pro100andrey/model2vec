@@ -13,7 +13,8 @@ import 'dart:ffi' as ffi;
 
 @ffi.Native<
   ffi.Int Function(
-    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Pointer<ffi.Size>,
     ffi.Size,
     ffi.Size,
     ffi.Double,
@@ -29,7 +30,8 @@ import 'dart:ffi' as ffi;
   )
 >()
 external int encode_sparse_documents(
-  ffi.Pointer<ffi.Pointer<ffi.Char>> texts_ptr,
+  ffi.Pointer<ffi.Uint8> texts,
+  ffi.Pointer<ffi.Size> offsets,
   int count,
   int max_length,
   double k1,
@@ -46,7 +48,8 @@ external int encode_sparse_documents(
 
 @ffi.Native<
   ffi.Int Function(
-    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Pointer<ffi.Size>,
     ffi.Size,
     ffi.Size,
     ffi.Double,
@@ -60,7 +63,8 @@ external int encode_sparse_documents(
   )
 >()
 external int encode_sparse_queries(
-  ffi.Pointer<ffi.Pointer<ffi.Char>> texts_ptr,
+  ffi.Pointer<ffi.Uint8> texts,
+  ffi.Pointer<ffi.Size> offsets,
   int count,
   int max_length,
   double norm_coefficient,
@@ -102,7 +106,8 @@ external void free_u32s(
 
 @ffi.Native<
   ffi.Int Function(
-    ffi.Pointer<ffi.Pointer<ffi.Char>>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Pointer<ffi.Size>,
     ffi.Size,
     ffi.Size,
     ffi.Pointer<ffi.Pointer<ffi.Float>>,
@@ -112,7 +117,8 @@ external void free_u32s(
   )
 >()
 external int generate_batch_embeddings_advanced(
-  ffi.Pointer<ffi.Pointer<ffi.Char>> texts_ptr,
+  ffi.Pointer<ffi.Uint8> texts,
+  ffi.Pointer<ffi.Size> offsets,
   int count,
   int max_length,
   ffi.Pointer<ffi.Pointer<ffi.Float>> out_data,
@@ -123,7 +129,8 @@ external int generate_batch_embeddings_advanced(
 
 @ffi.Native<
   ffi.Int Function(
-    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
     ffi.Size,
     ffi.Pointer<ffi.Pointer<ffi.Float>>,
     ffi.Pointer<ffi.Size>,
@@ -131,7 +138,8 @@ external int generate_batch_embeddings_advanced(
   )
 >()
 external int generate_embedding(
-  ffi.Pointer<ffi.Char> text,
+  ffi.Pointer<ffi.Uint8> text,
+  int text_len,
   int max_length,
   ffi.Pointer<ffi.Pointer<ffi.Float>> out_data,
   ffi.Pointer<ffi.Size> out_dim,
@@ -354,26 +362,30 @@ external void reset_sparse_load_progress();
 
 @ffi.Native<
   ffi.Int Function(
-    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
   )
 >()
 external int sparse_tokenize(
-  ffi.Pointer<ffi.Char> text,
+  ffi.Pointer<ffi.Uint8> text,
+  int text_len,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_json,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
 );
 
 @ffi.Native<
   ffi.Int Function(
-    ffi.Pointer<ffi.Char>,
+    ffi.Pointer<ffi.Uint8>,
+    ffi.Size,
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
     ffi.Pointer<ffi.Pointer<ffi.Char>>,
   )
 >()
 external int tokenize(
-  ffi.Pointer<ffi.Char> text,
+  ffi.Pointer<ffi.Uint8> text,
+  int text_len,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_json,
   ffi.Pointer<ffi.Pointer<ffi.Char>> out_error,
 );

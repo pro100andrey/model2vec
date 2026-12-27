@@ -179,24 +179,12 @@ void main(List<String> args) async {
   });
 }
 
-bool _isHost(CodeConfig codeConfig) {
-  final os = codeConfig.targetOS;
-  final arch = codeConfig.targetArchitecture;
-
-  if (Platform.isLinux && os == .linux && arch == .x64) {
-    return true;
-  }
-
-  if (Platform.isMacOS && os == .macOS) {
-    return arch == .arm64 || arch == .x64;
-  }
-
-  if (Platform.isWindows && os == .windows && arch == .x64) {
-    return true;
-  }
-
-  return false;
-}
+/// Whether cargo builds for the requested target by default: both the OS and
+/// the architecture have to match, as `flutter build` also asks an Apple
+/// silicon Mac for x64.
+bool _isHost(CodeConfig codeConfig) =>
+    codeConfig.targetOS == .current &&
+    codeConfig.targetArchitecture == .current;
 
 String _mapToTriple(CodeConfig codeConfig) {
   final os = codeConfig.targetOS;
@@ -315,6 +303,15 @@ Map<String, String> _getBuildEnvVars(CodeConfig codeConfig) {
       env['BINDGEN_EXTRA_CLANG_ARGS_$targetTripleEnvVar'] =
           '--sysroot=$sysroot -I$extraInclude'.replaceAll(r'\', '/');
     }
+  }
+
+  // Cargo strips release builds by default, and what the pinned toolchain's
+  // strip leaves behind is rejected by macOS 27: dlopen fails with "mis-aligned
+  // LINKEDIT string pool". That hits the proc macros rustc loads during the
+  // build as well as the library itself, so it depends on the machine building,
+  // not on the target.
+  if (Platform.isMacOS) {
+    env['CARGO_PROFILE_RELEASE_STRIP'] = 'none';
   }
 
   if (targetOS == OS.macOS) {

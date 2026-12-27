@@ -19,6 +19,13 @@
  * `uint32_t*` buffers released with `free_u32s(ptr, len)`. String outputs are
  * released with `free_string`. When an output length is 0, the pointer is NULL.
  *
+ * Input texts
+ * -----------
+ * Texts are UTF-8 with an explicit byte length and need no terminator, so they
+ * may contain NUL characters. Batch functions take `count` texts stored back to
+ * back in `texts`; text `i` spans bytes `offsets[i]..offsets[i + 1]`, so
+ * `offsets` has `count + 1` entries.
+ *
  * Stable error codes (Model2VecErrorKind):
  *   1 not initialized       2 model load failed     3 init from bytes failed
  *   4 lock poisoned         5 null argument         6 tokenization failed
@@ -71,11 +78,12 @@ int get_default_max_length(int* out_value, char** out_error);
 
 int get_median_token_length(int* out_value, char** out_error);
 
-int tokenize(const char* text, char** out_json, char** out_error);
+int tokenize(const uint8_t* text, size_t text_len, char** out_json, char** out_error);
 
 /* `max_length == 0` uses the active model's configured default max_length. */
 int generate_embedding(
-    const char* text,
+    const uint8_t* text,
+    size_t text_len,
     size_t max_length,
     float** out_data,
     size_t* out_dim,
@@ -84,7 +92,8 @@ int generate_embedding(
 
 /* `max_length == 0` uses the active model's configured default max_length. */
 int generate_batch_embeddings_advanced(
-    const char** texts_ptr,
+    const uint8_t* texts,
+    const size_t* offsets,
     size_t count,
     size_t max_length,
     float** out_data,
@@ -137,10 +146,16 @@ int get_sparse_info(
     char** out_error
 );
 
-int sparse_tokenize(const char* text, char** out_json, char** out_error);
+int sparse_tokenize(
+    const uint8_t* text,
+    size_t text_len,
+    char** out_json,
+    char** out_error
+);
 
 int encode_sparse_queries(
-    const char** texts_ptr,
+    const uint8_t* texts,
+    const size_t* offsets,
     size_t count,
     size_t max_length,
     double norm_coefficient,
@@ -154,7 +169,8 @@ int encode_sparse_queries(
 );
 
 int encode_sparse_documents(
-    const char** texts_ptr,
+    const uint8_t* texts,
+    const size_t* offsets,
     size_t count,
     size_t max_length,
     double k1,

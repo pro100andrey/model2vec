@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:model2vec/model2vec.dart';
@@ -75,6 +76,56 @@ void main() {
       final hitA = index.search(_sv({3: 1.0})).single;
       expect(hitA.id, 'a');
       expect(hitA.score, closeTo(30.0, 1e-6));
+    });
+
+    test('matches brute-force scoring through overwrites and removals', () {
+      final random = Random(3);
+      SparseVector vector() => _sv({
+        for (var i = 0; i < 12; i++)
+          random.nextInt(100): random.nextDouble() * 2 - 0.5,
+      });
+      final index = SparseIndex();
+      final expected = <String, SparseVector>{};
+      for (var step = 0; step < 3000; step++) {
+        final id = '${random.nextInt(200)}';
+        if (random.nextInt(3) == 0) {
+          expect(index.remove(id), expected.remove(id) != null);
+        } else {
+          final v = vector();
+          index.add(id, v);
+          expected[id] = v;
+        }
+      }
+      for (final ix in [index, SparseIndex.fromBytes(index.toBytes())]) {
+        expect(ix.ids, expected.keys);
+        final query = vector();
+        final hits = ix.search(query, topK: 1000);
+        expect(hits.map((h) => h.id).toSet(), {
+          for (final MapEntry(:key, :value) in expected.entries)
+            if (query.dot(value) > 0) key,
+        });
+        for (final hit in hits) {
+          expect(hit.score, closeTo(query.dot(expected[hit.id]!), 1e-9));
+        }
+        final top = ix.search(query).map((h) => h.id);
+        expect(top, hits.take(5).map((h) => h.id));
+      }
+    });
+
+    test('equal scores keep insertion order through overwrites', () {
+      final index = SparseIndex();
+      for (var i = 0; i < 40; i++) {
+        index.add('$i', _sv({1: 1}));
+      }
+      index
+        ..remove('5')
+        ..add('0', _sv({1: 1, 2: 1}));
+      for (final ix in [index, SparseIndex.fromBytes(index.toBytes())]) {
+        final all = ix.search(_sv({1: 1}), topK: 100).map((h) => h.id);
+        expect(all, index.ids);
+        final top = ix.search(_sv({1: 1}), topK: 3).map((h) => h.id);
+        expect(top, ['0', '1', '2']);
+      }
     });
 
     test('searchWithThreshold handles positive and non-positive floors', () {

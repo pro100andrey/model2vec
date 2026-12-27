@@ -6,6 +6,7 @@
 
 use anyhow::Result;
 use std::any::Any;
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -13,10 +14,9 @@ use std::path::Path;
 use std::sync::RwLock;
 
 mod model;
-mod piece_table;
+mod pieces;
 mod sparse;
 mod tokenizer;
-mod trie;
 
 use model::StaticModel;
 use sparse::{SparseRows, SparseStaticModel};
@@ -144,22 +144,36 @@ fn opt_f64(value: f64) -> Option<f64> {
     }
 }
 
-fn read_texts(texts_ptr: *const *const c_char, count: usize) -> Result<Vec<String>, FfiError> {
-    if texts_ptr.is_null() {
+/// Borrows `len` bytes of UTF-8 text at `ptr`. The length is explicit, so NUL
+/// characters are ordinary text.
+fn read_text<'a>(ptr: *const u8, len: usize) -> Result<Cow<'a, str>, FfiError> {
+    if ptr.is_null() {
+        return Err(FfiError::new(CODE_NULL_ARGUMENT, "text is null"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Ok(String::from_utf8_lossy(bytes))
+}
+
+/// Borrows `count` texts stored back to back at `ptr`, where text `i` spans
+/// bytes `offsets[i]..offsets[i + 1]`.
+fn read_texts<'a>(
+    ptr: *const u8,
+    offsets: *const usize,
+    count: usize,
+) -> Result<Vec<Cow<'a, str>>, FfiError> {
+    if ptr.is_null() || offsets.is_null() {
         return Err(FfiError::new(CODE_NULL_ARGUMENT, "texts pointer is null"));
     }
-    let mut texts = Vec::with_capacity(count);
-    for i in 0..count {
-        let ptr = unsafe { *texts_ptr.add(i) };
-        if ptr.is_null() {
-            return Err(FfiError::new(
-                CODE_NULL_ARGUMENT,
-                format!("null text at index {i}"),
-            ));
-        }
-        texts.push(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned());
-    }
-    Ok(texts)
+    let offsets = unsafe { std::slice::from_raw_parts(offsets, count + 1) };
+    offsets
+        .windows(2)
+        .map(|pair| {
+            let len = pair[1].checked_sub(pair[0]).ok_or_else(|| {
+                FfiError::new(CODE_TOKENIZATION_FAILED, "text offsets must not decrease")
+            })?;
+            read_text(unsafe { ptr.add(pair[0]) }, len)
+        })
+        .collect()
 }
 
 fn write_i32(out: *mut i32, value: i32) {
@@ -218,8 +232,12 @@ fn write_string(out: *mut *mut c_char, s: String) -> Result<(), FfiError> {
     if out.is_null() {
         return Ok(());
     }
-    let c = CString::new(s)
-        .map_err(|_| FfiError::new(CODE_TOKENIZATION_FAILED, "result contained an interior NUL byte"))?;
+    let c = CString::new(s).map_err(|_| {
+        FfiError::new(
+            CODE_TOKENIZATION_FAILED,
+            "result contained an interior NUL byte",
+        )
+    })?;
     unsafe { *out = c.into_raw() };
     Ok(())
 }
@@ -241,7 +259,9 @@ pub extern "C" fn init_embedder_advanced(
         if model_path.is_null() {
             return Err(FfiError::new(CODE_NULL_ARGUMENT, "model_path is null"));
         }
-        let path = unsafe { CStr::from_ptr(model_path) }.to_string_lossy().into_owned();
+        let path = unsafe { CStr::from_ptr(model_path) }
+            .to_string_lossy()
+            .into_owned();
         let token = opt_cstr(hf_token);
         let cache = opt_cstr(cache_dir);
         let sub = opt_cstr(subfolder);
@@ -308,11 +328,11 @@ pub extern "C" fn init_embedder_from_bytes(
 
         let mut model = StaticModel::from_bytes(tokenizer_bytes, model_bytes, config_bytes, norm)
             .map_err(|e| {
-                FfiError::new(
-                    CODE_INIT_FROM_BYTES_FAILED,
-                    format!("init from bytes failed: {e:#}"),
-                )
-            })?;
+            FfiError::new(
+                CODE_INIT_FROM_BYTES_FAILED,
+                format!("init from bytes failed: {e:#}"),
+            )
+        })?;
 
         if quantize_int8 != 0 {
             model = model.quantize_int8();
@@ -397,10 +417,7 @@ pub extern "C" fn is_quantized(out_value: *mut i32, out_error: *mut *mut c_char)
 pub extern "C" fn get_default_max_length(out_value: *mut i32, out_error: *mut *mut c_char) -> i32 {
     run_ffi(out_error, || {
         with_model(|m| {
-            let v = m
-                .default_max_length()
-                .map(|n| n as i32)
-                .unwrap_or(-1);
+            let v = m.default_max_length().map(|n| n as i32).unwrap_or(-1);
             write_i32(out_value, v);
             Ok(())
         })
@@ -419,15 +436,13 @@ pub extern "C" fn get_median_token_length(out_value: *mut i32, out_error: *mut *
 
 #[no_mangle]
 pub extern "C" fn tokenize(
-    text: *const c_char,
+    text: *const u8,
+    text_len: usize,
     out_json: *mut *mut c_char,
     out_error: *mut *mut c_char,
 ) -> i32 {
     run_ffi(out_error, || {
-        if text.is_null() {
-            return Err(FfiError::new(CODE_NULL_ARGUMENT, "text is null"));
-        }
-        let input = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        let input = read_text(text, text_len)?;
         with_model(|model| {
             let tokens = model.tokenizer.tokenize_strings(&input);
             let json = serde_json::to_string(&tokens).map_err(|e| {
@@ -443,17 +458,15 @@ pub extern "C" fn tokenize(
 
 #[no_mangle]
 pub extern "C" fn generate_embedding(
-    text: *const c_char,
+    text: *const u8,
+    text_len: usize,
     max_length: usize,
     out_data: *mut *mut f32,
     out_dim: *mut usize,
     out_error: *mut *mut c_char,
 ) -> i32 {
     run_ffi(out_error, || {
-        if text.is_null() {
-            return Err(FfiError::new(CODE_NULL_ARGUMENT, "text is null"));
-        }
-        let text_str = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        let input = read_text(text, text_len)?;
         with_model(|model| {
             let eff_max_len = if max_length == 0 {
                 model.default_max_length()
@@ -461,7 +474,7 @@ pub extern "C" fn generate_embedding(
                 Some(max_length)
             };
             let embedding = model
-                .encode_flat(&[text_str], eff_max_len)
+                .encode_flat(&[input], eff_max_len)
                 .map_err(|e| FfiError::new(CODE_TOKENIZATION_FAILED, format!("{e:#}")))?;
             write_usize(out_dim, embedding.len());
             alloc_slice(out_data, embedding);
@@ -473,7 +486,8 @@ pub extern "C" fn generate_embedding(
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn generate_batch_embeddings_advanced(
-    texts_ptr: *const *const c_char,
+    texts: *const u8,
+    offsets: *const usize,
     count: usize,
     max_length: usize,
     out_data: *mut *mut f32,
@@ -482,7 +496,7 @@ pub extern "C" fn generate_batch_embeddings_advanced(
     out_error: *mut *mut c_char,
 ) -> i32 {
     run_ffi(out_error, || {
-        let texts = read_texts(texts_ptr, count)?;
+        let texts = read_texts(texts, offsets, count)?;
         with_model(|model| {
             let dim = model.dim();
             let eff_max_len = if max_length == 0 {
@@ -524,7 +538,9 @@ pub extern "C" fn init_sparse_advanced(
         if model_path.is_null() {
             return Err(FfiError::new(CODE_NULL_ARGUMENT, "model_path is null"));
         }
-        let path = unsafe { CStr::from_ptr(model_path) }.to_string_lossy().into_owned();
+        let path = unsafe { CStr::from_ptr(model_path) }
+            .to_string_lossy()
+            .into_owned();
         let token = opt_cstr(hf_token);
         let cache = opt_cstr(cache_dir);
         let sub = opt_cstr(subfolder);
@@ -576,7 +592,7 @@ pub extern "C" fn init_sparse_from_bytes(
             .map_err(|e| {
                 FfiError::new(
                     CODE_INIT_FROM_BYTES_FAILED,
-                    format!("sparse init from bytes failed: {e}"),
+                    format!("sparse init from bytes failed: {e:#}"),
                 )
             })?;
 
@@ -623,7 +639,10 @@ pub extern "C" fn get_sparse_info(
         with_sparse(|m| {
             let cfg = m.config();
             write_i32(out_dim, m.dim() as i32);
-            write_i32(out_max_length, cfg.max_length.map(|n| n as i32).unwrap_or(-1));
+            write_i32(
+                out_max_length,
+                cfg.max_length.map(|n| n as i32).unwrap_or(-1),
+            );
             write_i32(out_median_token_length, m.median_token_length() as i32);
             write_f64(out_k1, cfg.k1);
             write_f64(out_norm_coeff, cfg.norm_coefficient);
@@ -636,15 +655,13 @@ pub extern "C" fn get_sparse_info(
 
 #[no_mangle]
 pub extern "C" fn sparse_tokenize(
-    text: *const c_char,
+    text: *const u8,
+    text_len: usize,
     out_json: *mut *mut c_char,
     out_error: *mut *mut c_char,
 ) -> i32 {
     run_ffi(out_error, || {
-        if text.is_null() {
-            return Err(FfiError::new(CODE_NULL_ARGUMENT, "text is null"));
-        }
-        let input = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        let input = read_text(text, text_len)?;
         with_sparse(|model| {
             let tokens = model.tokenizer.tokenize_strings(&input);
             let json = serde_json::to_string(&tokens).map_err(|e| {
@@ -661,7 +678,8 @@ pub extern "C" fn sparse_tokenize(
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn encode_sparse_queries(
-    texts_ptr: *const *const c_char,
+    texts: *const u8,
+    offsets: *const usize,
     count: usize,
     max_length: usize,
     norm_coefficient: f64,
@@ -674,7 +692,7 @@ pub extern "C" fn encode_sparse_queries(
     out_error: *mut *mut c_char,
 ) -> i32 {
     run_ffi(out_error, || {
-        let texts = read_texts(texts_ptr, count)?;
+        let texts = read_texts(texts, offsets, count)?;
         with_sparse(|model| {
             let eff_max_len = if max_length == 0 {
                 model.config().max_length
@@ -702,7 +720,8 @@ pub extern "C" fn encode_sparse_queries(
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub extern "C" fn encode_sparse_documents(
-    texts_ptr: *const *const c_char,
+    texts: *const u8,
+    offsets: *const usize,
     count: usize,
     max_length: usize,
     k1: f64,
@@ -717,7 +736,7 @@ pub extern "C" fn encode_sparse_documents(
     out_error: *mut *mut c_char,
 ) -> i32 {
     run_ffi(out_error, || {
-        let texts = read_texts(texts_ptr, count)?;
+        let texts = read_texts(texts, offsets, count)?;
         with_sparse(|model| {
             let eff_max_len = if max_length == 0 {
                 model.config().max_length
@@ -839,4 +858,22 @@ pub extern "C" fn free_embedder(out_error: *mut *mut c_char) -> i32 {
         *lock = None;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_are_split_by_offsets_and_keep_nul() {
+        let bytes = "a\0bпривет".as_bytes();
+        let offsets = [0, 3, 3, bytes.len()];
+        let texts = read_texts(bytes.as_ptr(), offsets.as_ptr(), 3)
+            .ok()
+            .unwrap();
+        assert_eq!(texts, ["a\0b", "", "привет"]);
+        assert!(texts.iter().all(|t| matches!(t, Cow::Borrowed(_))));
+        assert!(read_texts(bytes.as_ptr(), [2, 1].as_ptr(), 1).is_err());
+        assert!(read_texts(std::ptr::null(), offsets.as_ptr(), 3).is_err());
+    }
 }

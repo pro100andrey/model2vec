@@ -109,8 +109,10 @@ abstract final class SparseModel2Vec {
   /// path, replacing any currently active sparse model.
   ///
   /// `model.safetensors` remains memory-mapped until [unloadModel] or another
-  /// load replaces it (on Windows, unload before deleting or overwriting a
-  /// local model directory).
+  /// load replaces it and must not be modified until then: overwriting
+  /// or truncating a mapped file can crash the process, and Windows refuses to
+  /// delete it. To update a local model, write to a new directory or call
+  /// [unloadModel] first.
   static void loadModel(String modelPath) =>
       loadModelAdvanced(modelPath: modelPath);
 
@@ -236,11 +238,14 @@ abstract final class SparseModel2Vec {
 
   /// Tokenizes [text] using the active sparse model's tokenizer.
   static List<String> tokenize(String text) => using((arena) {
-    final textPtr = text.toNativeUtf8(allocator: arena).cast<Char>();
+    final (:bytes, :length) = textToNative(text, arena);
     final outJson = arena<Pointer<Char>>();
     final outError = arena<Pointer<Char>>();
 
-    checkNative(native.sparse_tokenize(textPtr, outJson, outError), outError);
+    checkNative(
+      native.sparse_tokenize(bytes, length, outJson, outError),
+      outError,
+    );
 
     final jsonPtr = outJson.value;
     try {
@@ -275,16 +280,14 @@ abstract final class SparseModel2Vec {
     double? normCoefficient,
   }) {
     validateMaxLength(maxLength);
+    validateNotNan(normCoefficient, 'normCoefficient');
     if (texts.isEmpty) {
       return [];
     }
 
     return using((arena) {
       final count = texts.length;
-      final textPointers = arena<Pointer<Char>>(count);
-      for (var i = 0; i < count; i++) {
-        textPointers[i] = texts[i].toNativeUtf8(allocator: arena).cast<Char>();
-      }
+      final (:bytes, :offsets) = textsToNative(texts, arena);
 
       final outDim = arena<Size>();
       final outIndptr = arena<Pointer<Uint32>>();
@@ -296,7 +299,8 @@ abstract final class SparseModel2Vec {
 
       checkNative(
         native.encode_sparse_queries(
-          textPointers,
+          bytes,
+          offsets,
           count,
           maxLength ?? 0,
           normCoefficient ?? double.nan,
@@ -376,16 +380,16 @@ abstract final class SparseModel2Vec {
     double? poolExponent,
   }) {
     validateMaxLength(maxLength);
+    validateNotNan(k1, 'k1');
+    validateNotNan(lengthExponent, 'lengthExponent');
+    validateNotNan(poolExponent, 'poolExponent');
     if (texts.isEmpty) {
       return [];
     }
 
     return using((arena) {
       final count = texts.length;
-      final textPointers = arena<Pointer<Char>>(count);
-      for (var i = 0; i < count; i++) {
-        textPointers[i] = texts[i].toNativeUtf8(allocator: arena).cast<Char>();
-      }
+      final (:bytes, :offsets) = textsToNative(texts, arena);
 
       final outDim = arena<Size>();
       final outIndptr = arena<Pointer<Uint32>>();
@@ -397,7 +401,8 @@ abstract final class SparseModel2Vec {
 
       checkNative(
         native.encode_sparse_documents(
-          textPointers,
+          bytes,
+          offsets,
           count,
           maxLength ?? 0,
           k1 ?? double.nan,

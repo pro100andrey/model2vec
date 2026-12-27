@@ -43,15 +43,19 @@ jobs:
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: stable
-      - name: Install Rust ${{ env.RUSTUP_TOOLCHAIN }} (host target + clippy)
-        # --profile minimal omits clippy, so request the component explicitly.
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+      - name: Install Rust ${{ env.RUSTUP_TOOLCHAIN }} (host target + clippy, rustfmt)
+        # --profile minimal omits both, so request the components explicitly.
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
       - name: Cache cargo registry + build
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: native
+      - name: Check formatting (native)
+        run: cargo fmt --manifest-path native/Cargo.toml --check
       - name: Clippy (native)
         run: cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings
+      - name: Unit tests (native)
+        run: cargo test --manifest-path native/Cargo.toml
       - run: dart pub get
       - name: Run unit tests (no model download)
         run: dart test -x integration

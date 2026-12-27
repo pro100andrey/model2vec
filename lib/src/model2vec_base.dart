@@ -120,11 +120,11 @@ abstract final class Model2Vec {
   ///
   /// Throws a [Model2VecException] if tokenization fails or no model is loaded.
   static List<String> tokenize(String text) => using((arena) {
-    final textPtr = text.toNativeUtf8(allocator: arena).cast<Char>();
+    final (:bytes, :length) = textToNative(text, arena);
     final outJson = arena<Pointer<Char>>();
     final outError = arena<Pointer<Char>>();
 
-    checkNative(native.tokenize(textPtr, outJson, outError), outError);
+    checkNative(native.tokenize(bytes, length, outJson, outError), outError);
 
     final jsonPtr = outJson.value;
     try {
@@ -147,8 +147,10 @@ abstract final class Model2Vec {
   /// already int8 are kept as-is.
   ///
   /// `model.safetensors` remains memory-mapped until [unloadModel] or another
-  /// load replaces it (on Windows, unload before deleting or overwriting a
-  /// local model directory).
+  /// load replaces it and must not be modified until then: overwriting
+  /// or truncating a mapped file can crash the process, and Windows refuses to
+  /// delete it. To update a local model, write to a new directory or call
+  /// [unloadModel] first.
   ///
   /// This is synchronous and blocks the calling isolate for the whole load,
   /// including the first download. Use [loadModelAsync] to load off-thread.
@@ -356,8 +358,8 @@ abstract final class Model2Vec {
   /// For sparse retrieval models (`shimmer`, `shimmer-multilingual`), see
   /// `SparseModel2Vec.recommendedModels`.
   ///
-  /// A curated, offline catalog — not fetched from Hugging Face (see
-  /// `docs/adr/0003`), since the editorial fields here cannot be fetched.
+  /// A curated, offline catalog — not fetched from Hugging Face, since
+  /// the editorial fields here cannot be fetched.
   // ignore: omit_obvious_property_types  explicit type documents the public API
   static const List<RecommendedModel> recommendedModels = [
     // --- Blink (float32) ---
@@ -428,14 +430,15 @@ abstract final class Model2Vec {
   static Float32List generateEmbedding(String text, {int? maxLength}) {
     validateMaxLength(maxLength);
     return using((arena) {
-      final textPtr = text.toNativeUtf8(allocator: arena).cast<Char>();
+      final (:bytes, :length) = textToNative(text, arena);
       final outData = arena<Pointer<Float>>();
       final outDim = arena<Size>();
       final outError = arena<Pointer<Char>>();
 
       checkNative(
         native.generate_embedding(
-          textPtr,
+          bytes,
+          length,
           maxLength ?? 0,
           outData,
           outDim,
@@ -477,10 +480,7 @@ abstract final class Model2Vec {
 
     return using((arena) {
       final count = texts.length;
-      final textPointers = arena<Pointer<Char>>(count);
-      for (var i = 0; i < count; i++) {
-        textPointers[i] = texts[i].toNativeUtf8(allocator: arena).cast<Char>();
-      }
+      final (:bytes, :offsets) = textsToNative(texts, arena);
 
       final outData = arena<Pointer<Float>>();
       final outDim = arena<Size>();
@@ -489,7 +489,8 @@ abstract final class Model2Vec {
 
       checkNative(
         native.generate_batch_embeddings_advanced(
-          textPointers,
+          bytes,
+          offsets,
           count,
           maxLength ?? 0,
           outData,

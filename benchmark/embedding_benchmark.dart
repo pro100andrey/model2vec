@@ -9,7 +9,15 @@ const testText =
 
 late List<String> batchTexts;
 
-class EmbeddingBenchmark extends BenchmarkBase {
+/// Reports the time of one [run]; the harness times ten by default.
+abstract class SingleRunBenchmark extends BenchmarkBase {
+  SingleRunBenchmark(super.name);
+
+  @override
+  void exercise() => run();
+}
+
+class EmbeddingBenchmark extends SingleRunBenchmark {
   EmbeddingBenchmark() : super('Single');
 
   @override
@@ -18,7 +26,7 @@ class EmbeddingBenchmark extends BenchmarkBase {
   }
 }
 
-class BatchEmbeddingBenchmark extends BenchmarkBase {
+class BatchEmbeddingBenchmark extends SingleRunBenchmark {
   BatchEmbeddingBenchmark() : super('Batch (32)');
 
   @override
@@ -27,7 +35,7 @@ class BatchEmbeddingBenchmark extends BenchmarkBase {
   }
 }
 
-class SparseQueryBenchmark extends BenchmarkBase {
+class SparseQueryBenchmark extends SingleRunBenchmark {
   SparseQueryBenchmark() : super('Query');
 
   @override
@@ -36,7 +44,7 @@ class SparseQueryBenchmark extends BenchmarkBase {
   }
 }
 
-class SparseDocBatchBenchmark extends BenchmarkBase {
+class SparseDocBatchBenchmark extends SingleRunBenchmark {
   SparseDocBatchBenchmark() : super('Docs (32)');
 
   @override

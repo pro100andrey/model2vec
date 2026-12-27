@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:model2vec/model2vec.dart';
@@ -234,6 +235,95 @@ void main() {
       // A cleared dimension lets a different-dim vector be added afresh.
       index.add('b', _v([1, 0]));
       expect(index.dimension, 2);
+    });
+
+    for (final quantized in [false, true]) {
+      // Enough entries for several storage blocks, a dimension that is not a
+      // whole number of SIMD lanes, and removals that make vectors move.
+      test('scores match cosineSimilarity (quantized: $quantized)', () {
+        final random = Random(7);
+        Float32List vector() => _v([
+          for (var i = 0; i < 13; i++) random.nextDouble() * 2 - 1,
+        ]);
+        final index = EmbeddingIndex(quantized: quantized);
+        final expected = <String, Float32List>{};
+        void add(String id) {
+          final v = vector();
+          index.add(id, v, payload: 'payload of $id');
+          expected[id] = v;
+        }
+
+        for (var i = 0; i < 700; i++) {
+          add('$i');
+        }
+        for (var i = 0; i < 700; i += 3) {
+          expect(index.remove('$i'), isTrue);
+          expected.remove('$i');
+        }
+        for (var i = 1; i < 700; i += 30) {
+          add('$i'); // overwrites, keeping its place, or re-adds at the end
+        }
+        index.add('zero', Float32List(13));
+        expected['zero'] = Float32List(13);
+
+        for (final ix in [index, EmbeddingIndex.fromBytes(index.toBytes())]) {
+          expect(ix.ids, expected.keys);
+          final query = vector();
+          final hits = ix.search(query, topK: ix.length);
+          expect(hits.map((h) => h.id).toSet(), expected.keys.toSet());
+          for (final hit in hits) {
+            final stored = quantized
+                ? Model2VecUtils.dequantizeInt8(
+                    Model2VecUtils.quantizeToInt8(expected[hit.id]!),
+                  )
+                : expected[hit.id]!;
+            expect(
+              hit.score,
+              closeTo(Model2VecUtils.cosineSimilarity(query, stored), 1e-6),
+            );
+            expect(
+              hit.payload,
+              hit.id == 'zero' ? isNull : 'payload of ${hit.id}',
+            );
+          }
+          final top = ix.search(query, topK: 10).map((h) => h.id);
+          expect(top, hits.take(10).map((h) => h.id));
+        }
+      });
+    }
+
+    test('equal scores keep insertion order through removals', () {
+      final index = EmbeddingIndex()..add('gone', _v([0, 1]));
+      for (var i = 0; i < 40; i++) {
+        index.add('$i', _v([1, 0]));
+      }
+      index
+        ..remove('gone')
+        ..remove('5')
+        ..add('7', _v([2, 0]));
+      for (final ix in [index, EmbeddingIndex.fromBytes(index.toBytes())]) {
+        final all = ix.search(_v([1, 0]), topK: 100).map((h) => h.id);
+        expect(all, index.ids);
+        final top = ix.search(_v([1, 0]), topK: 3).map((h) => h.id);
+        expect(top, ['0', '1', '2']);
+      }
+    });
+
+    test('scores vectors of extreme magnitude', () {
+      for (final scale in [3e38, 2e19, 1.0, 1e-23, 1e-38]) {
+        final v = _v([scale, scale / 2, 0]);
+        final index = EmbeddingIndex()..add('v', v);
+        for (final query in [
+          v,
+          _v([2, 1, 0]),
+        ]) {
+          expect(
+            index.search(query).single.score,
+            closeTo(1, 1e-6),
+            reason: '$scale',
+          );
+        }
+      }
     });
 
     test('negative topK returns empty', () {

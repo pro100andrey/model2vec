@@ -3,9 +3,26 @@ import 'dart:typed_data';
 
 import 'embedding_index.dart';
 import 'sparse_vector.dart';
+import 'top_k.dart';
 
 typedef _Slot = ({String id, SparseVector vector, String? payload});
-typedef _Posting = ({int slot, double weight});
+
+/// The documents that contain one token, as growable parallel arrays: 8 bytes
+/// per entry, scanned in order.
+class _Postings {
+  var slots = Int32List(4);
+  var weights = Float32List(4);
+  var length = 0;
+
+  void add(int slot, double weight) {
+    if (length == slots.length) {
+      slots = Int32List(length * 2)..setRange(0, length, slots);
+      weights = Float32List(length * 2)..setRange(0, length, weights);
+    }
+    slots[length] = slot;
+    weights[length++] = weight;
+  }
+}
 
 /// An in-memory inverted index over [SparseVector] documents for fast lexical
 /// and hybrid retrieval (e.g. with `minishlab/shimmer`).
@@ -19,7 +36,11 @@ class SparseIndex {
 
   final _idToSlot = <String, int>{};
   final _slots = <_Slot?>[];
-  final _postings = <int, List<_Posting>>{};
+  final _postings = <int, _Postings>{};
+  // Per slot: when its id was inserted. Orders equal scores, since overwriting
+  // a document moves it to a new slot.
+  final _ranks = <int>[];
+  var _nextRank = 0;
   var _liveCount = 0;
   var _totalPostings = 0;
   var _livePostings = 0;
@@ -55,6 +76,7 @@ class SparseIndex {
       _liveCount--;
     }
 
+    _ranks.add(previousSlot == null ? _nextRank++ : _ranks[previousSlot]);
     final slot = _slots.length;
     _slots.add((id: id, vector: vector, payload: payload));
     _idToSlot[id] = slot;
@@ -84,6 +106,8 @@ class SparseIndex {
 
     if (_liveCount == 0) {
       _slots.clear();
+      _ranks.clear();
+      _nextRank = 0;
       _postings.clear();
       _totalPostings = 0;
       _livePostings = 0;
@@ -99,6 +123,8 @@ class SparseIndex {
   void clear() {
     _idToSlot.clear();
     _slots.clear();
+    _ranks.clear();
+    _nextRank = 0;
     _postings.clear();
     _liveCount = 0;
     _totalPostings = 0;
@@ -119,21 +145,16 @@ class SparseIndex {
       return [];
     }
 
-    final acc = _accumulateScores(query);
-    final hits = <SearchResult>[];
-    for (final slotIdx in acc.touched) {
-      final score = acc.scores[slotIdx];
-      if (score > 0.0) {
-        final slot = _slots[slotIdx]!;
-        hits.add(SearchResult(slot.id, score, payload: slot.payload));
+    final scores = _scoreAll(query);
+    final best = TopK(topK, _liveCount, ranks: _ranks);
+    for (var slot = 0; slot < scores.length; slot++) {
+      // Most documents share no token with the query. Removed ones may still
+      // have postings, so they are told apart only once they score.
+      if (scores[slot] > 0.0 && _slots[slot] != null) {
+        best.offer(slot, scores[slot]);
       }
     }
-
-    hits.sort((a, b) => b.score.compareTo(a.score));
-    if (topK >= hits.length) {
-      return hits;
-    }
-    return hits.sublist(0, topK);
+    return _results(best);
   }
 
   /// Returns every document whose dot-product similarity to [query] is
@@ -149,67 +170,46 @@ class SparseIndex {
     }
     _checkQueryDimension(query.dimension);
 
-    final acc = _accumulateScores(query);
-    final hits = <SearchResult>[];
-    if (threshold > 0.0) {
-      for (final slotIdx in acc.touched) {
-        final score = acc.scores[slotIdx];
-        if (score >= threshold) {
-          final slot = _slots[slotIdx]!;
-          hits.add(SearchResult(slot.id, score, payload: slot.payload));
-        }
-      }
-    } else {
-      for (var i = 0; i < _slots.length; i++) {
-        final slot = _slots[i];
-        if (slot == null) {
-          continue;
-        }
-        final score = acc.scores[i];
-        if (score >= threshold) {
-          hits.add(SearchResult(slot.id, score, payload: slot.payload));
-        }
+    final scores = _scoreAll(query);
+    final best = TopK(_liveCount, _liveCount, ranks: _ranks);
+    for (var slot = 0; slot < scores.length; slot++) {
+      if (scores[slot] >= threshold && _slots[slot] != null) {
+        best.offer(slot, scores[slot]);
       }
     }
-
-    hits.sort((a, b) => b.score.compareTo(a.score));
-    return hits;
+    return _results(best);
   }
 
-  ({Float64List scores, List<int> touched}) _accumulateScores(
-    SparseVector query,
-  ) {
+  /// Dot product of [query] with the document in every slot. Slots of removed
+  /// documents hold meaningless values.
+  Float64List _scoreAll(SparseVector query) {
     final scores = Float64List(_slots.length);
-    final seen = Uint8List(_slots.length);
-    final touched = <int>[];
-    final qIdx = query.indices;
-    final qVal = query.values;
-    for (var i = 0; i < qIdx.length; i++) {
-      final list = _postings[qIdx[i]];
-      if (list == null) {
+    final (:indices, :values) = sparseVectorLists(query);
+    for (var i = 0; i < indices.length; i++) {
+      final postings = _postings[indices[i]];
+      if (postings == null) {
         continue;
       }
-      final qw = qVal[i];
-      for (final posting in list) {
-        final slot = posting.slot;
-        if (_slots[slot] == null) {
-          continue;
-        }
-        if (seen[slot] == 0) {
-          seen[slot] = 1;
-          touched.add(slot);
-        }
-        scores[slot] += qw * posting.weight;
+      final slots = postings.slots;
+      final weights = postings.weights;
+      final length = postings.length;
+      final weight = values[i];
+      for (var k = 0; k < length; k++) {
+        scores[slots[k]] += weight * weights[k];
       }
     }
-    return (scores: scores, touched: touched);
+    return scores;
   }
 
+  List<SearchResult> _results(TopK best) => [
+    for (final (:slot, :score) in best.drain())
+      SearchResult(_slots[slot]!.id, score, payload: _slots[slot]!.payload),
+  ];
+
   void _addPostings(int slot, SparseVector vector) {
-    final indices = vector.indices;
-    final values = vector.values;
+    final (:indices, :values) = sparseVectorLists(vector);
     for (var i = 0; i < indices.length; i++) {
-      (_postings[indices[i]] ??= []).add((slot: slot, weight: values[i]));
+      (_postings[indices[i]] ??= _Postings()).add(slot, values[i]);
     }
   }
 
@@ -221,22 +221,22 @@ class SparseIndex {
       return;
     }
 
-    final live = <_Slot>[];
-    for (final slot in _slots) {
-      if (slot != null) {
-        live.add(slot);
-      }
-    }
+    // In id order, not slot order: an overwritten document sits in a later slot
+    // but keeps its place in [ids].
+    final live = [for (final slot in _idToSlot.values) _slots[slot]!];
 
     _slots.clear();
+    _ranks.clear();
     _idToSlot.clear();
     _postings.clear();
     for (final entry in live) {
       final slot = _slots.length;
       _slots.add(entry);
+      _ranks.add(slot);
       _idToSlot[entry.id] = slot;
       _addPostings(slot, entry.vector);
     }
+    _nextRank = _slots.length;
     _totalPostings = _livePostings;
   }
 
@@ -267,7 +267,7 @@ class SparseIndex {
   Uint8List toBytes() {
     final dim = _dimension ?? 0;
     final liveSlots = <_Slot>[
-      for (final slot in _slots) ?slot,
+      for (final slot in _idToSlot.values) _slots[slot]!,
     ];
     final idByteList = liveSlots
         .map((s) => utf8.encode(s.id))
@@ -304,16 +304,16 @@ class SparseIndex {
       bytes.setRange(o, o + idBytes.length, idBytes);
       o += idBytes.length;
 
-      final vec = liveSlots[i].vector;
-      final nnz = vec.nnz;
+      final (:indices, :values) = sparseVectorLists(liveSlots[i].vector);
+      final nnz = indices.length;
       data.setUint32(o, nnz, .little);
       o += 4;
       for (var k = 0; k < nnz; k++) {
-        data.setUint32(o, vec.indices[k], .little);
+        data.setUint32(o, indices[k], .little);
         o += 4;
       }
       for (var k = 0; k < nnz; k++) {
-        data.setFloat32(o, vec.values[k], .little);
+        data.setFloat32(o, values[k], .little);
         o += 4;
       }
 

@@ -138,6 +138,17 @@ void main() {
           maxLength: 2,
         );
         expect(customDoc, isNot(equals(defaultDoc)));
+        expect(
+          () => SparseModel2Vec.encodeDocument('alpha', k1: double.nan),
+          throwsArgumentError,
+        );
+        expect(
+          () => SparseModel2Vec.encodeQuery(
+            'alpha',
+            normCoefficient: double.nan,
+          ),
+          throwsArgumentError,
+        );
 
         final qAsync = await SparseModel2Vec.encodeQueryAsync('password reset');
         expect(qAsync, equals(SparseModel2Vec.encodeQuery('password reset')));

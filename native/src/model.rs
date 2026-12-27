@@ -257,8 +257,6 @@ pub struct StaticModel {
     /// Per-row left shift applied in the integer sum (set by `quantize_int8`).
     row_shifts: Option<Vec<u8>>,
     normalize: bool,
-    median_token_length: usize,
-    unk_token_id: Option<usize>,
     default_max_length: Option<usize>,
 }
 
@@ -288,24 +286,6 @@ pub(crate) fn config_max_length(cfg: &Value) -> Result<Option<usize>> {
             Ok(Some(n))
         }
     }
-}
-
-pub(crate) fn truncate_str(s: &str, max_tokens: usize, median_len: usize) -> &str {
-    let s = s.trim_start();
-    let budget = max_tokens.saturating_mul(median_len).max(32);
-    let Some((byte_idx, _)) = s.char_indices().nth(budget) else {
-        return s;
-    };
-    let tail = &s[byte_idx..];
-    let mut end = byte_idx;
-    for (rel, c) in tail.char_indices() {
-        if c.is_whitespace() || rel >= 64 {
-            end = byte_idx + rel;
-            break;
-        }
-        end = byte_idx + rel + c.len_utf8();
-    }
-    &s[..end]
 }
 
 fn match_local_layout(folder: &Path) -> Option<ModelFiles> {
@@ -474,7 +454,10 @@ impl StaticModel {
         let tokenizer = FastWordPiece::from_json_bytes(tokenizer_bytes)?;
         let cfg: Value =
             serde_json::from_slice(config_bytes).context("failed to parse config.json")?;
-        let cfg_norm = cfg.get("normalize").and_then(Value::as_bool).unwrap_or(true);
+        let cfg_norm = cfg
+            .get("normalize")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
         let normalize = normalize.unwrap_or(cfg_norm);
         let default_max_length = config_max_length(&cfg)?;
 
@@ -519,14 +502,12 @@ impl StaticModel {
             Dtype::I8 => Embeddings::I8(backing_from_slice(mmap, raw, count, |b| {
                 b.iter().map(|&v| v as i8).collect()
             })?),
-            Dtype::F16 => bail!(
-                "unsupported legacy float16 tensor dtype; use a Blink float32 or int8 model"
-            ),
+            Dtype::F16 => {
+                bail!("unsupported legacy float16 tensor dtype; use a Blink float32 or int8 model")
+            }
             other => bail!("unsupported tensor dtype: {other:?}"),
         };
 
-        let median_token_length = tokenizer.median_token_length();
-        let unk_token_id = tokenizer.unk_id();
         Ok(Self {
             tokenizer,
             embeddings,
@@ -535,8 +516,6 @@ impl StaticModel {
             col_scales: None,
             row_shifts: None,
             normalize,
-            median_token_length,
-            unk_token_id,
             default_max_length,
         })
     }
@@ -549,17 +528,19 @@ impl StaticModel {
         subfolder: Option<&str>,
     ) -> Result<Self> {
         let guard = DENSE_LOAD.start_guard();
-        let files =
-            resolve_model_files(repo_or_path, token, cache_dir, subfolder, &DENSE_LOAD)?;
+        let files = resolve_model_files(repo_or_path, token, cache_dir, subfolder, &DENSE_LOAD)?;
         DENSE_LOAD.set_phase(PHASE_PARSING);
-        let tokenizer_bytes = fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
+        let tokenizer_bytes =
+            fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
         let config_bytes = fs::read(&files.config).context("failed to read config.json")?;
-        let model_file = fs::File::open(&files.model).context("failed to open model.safetensors")?;
+        let model_file =
+            fs::File::open(&files.model).context("failed to open model.safetensors")?;
         // SAFETY: `model.safetensors` is treated as immutable on disk for the
         // lifetime of the read-only mapping stored in `Arc<Mmap>` (and is
         // dropped immediately when `quantize_int8` replaces the backing store).
-        let mmap =
-            Arc::new(unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?);
+        let mmap = Arc::new(
+            unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?,
+        );
         let model = Self::from_bytes_inner(
             &tokenizer_bytes,
             &mmap[..],
@@ -593,8 +574,6 @@ impl StaticModel {
                 tokenizer.id_bound()
             );
         }
-        let median_token_length = tokenizer.median_token_length();
-        let unk_token_id = tokenizer.unk_id();
         Ok(Self {
             tokenizer,
             embeddings: Embeddings::F32(Backing::Owned(embeddings)),
@@ -603,8 +582,6 @@ impl StaticModel {
             col_scales: None,
             row_shifts: None,
             normalize,
-            median_token_length,
-            unk_token_id,
             default_max_length: Some(DEFAULT_MAX_LENGTH),
         })
     }
@@ -631,8 +608,6 @@ impl StaticModel {
                 tokenizer.id_bound()
             );
         }
-        let median_token_length = tokenizer.median_token_length();
-        let unk_token_id = tokenizer.unk_id();
         Ok(Self {
             tokenizer,
             embeddings: Embeddings::I8(Backing::Owned(embeddings)),
@@ -641,8 +616,6 @@ impl StaticModel {
             col_scales: None,
             row_shifts: None,
             normalize,
-            median_token_length,
-            unk_token_id,
             default_max_length: Some(DEFAULT_MAX_LENGTH),
         })
     }
@@ -661,27 +634,11 @@ impl StaticModel {
         self
     }
 
-    fn row_f32<'a>(&self, table: &'a [f32], r: usize) -> Result<&'a [f32]> {
-        if r >= self.rows {
-            bail!("token row {r} out of range (vocab size {})", self.rows);
-        }
-        let start = r * self.cols;
-        Ok(&table[start..start + self.cols])
-    }
-
-    fn row_i8<'a>(&self, table: &'a [i8], r: usize) -> Result<&'a [i8]> {
-        if r >= self.rows {
-            bail!("token row {r} out of range (vocab size {})", self.rows);
-        }
-        let start = r * self.cols;
-        Ok(&table[start..start + self.cols])
-    }
-
     /// Encodes `sentences` into one flat, row-major `sentences.len() * cols`
     /// buffer using thread-local scratch buffers.
-    pub fn encode_flat(
+    pub fn encode_flat<S: AsRef<str> + Sync>(
         &self,
-        sentences: &[String],
+        sentences: &[S],
         max_length: Option<usize>,
     ) -> Result<Vec<f32>> {
         let dim = self.cols;
@@ -691,7 +648,7 @@ impl StaticModel {
             .ok_or_else(|| anyhow!("batch output length overflow"))?;
         let mut out = vec![0.0_f32; total];
         if sentences.len() == 1 {
-            self.encode_one_into(&sentences[0], max_length, &mut out)?;
+            self.encode_one_into(sentences[0].as_ref(), max_length, &mut out);
         } else if !sentences.is_empty() {
             let threads = rayon::current_num_threads().max(1);
             let min_len = sentences.len().div_ceil(threads).clamp(4, 64);
@@ -699,94 +656,70 @@ impl StaticModel {
                 .par_iter()
                 .zip(out.par_chunks_mut(dim))
                 .with_min_len(min_len)
-                .try_for_each(|(text, dst)| self.encode_one_into(text, max_length, dst))?;
+                .for_each(|(text, dst)| self.encode_one_into(text.as_ref(), max_length, dst));
         }
         Ok(out)
     }
 
-    fn encode_one_into(
-        &self,
-        text: &str,
-        max_length: Option<usize>,
-        dst: &mut [f32],
-    ) -> Result<()> {
-        let truncated = max_length
-            .map(|max_tok| truncate_str(text, max_tok, self.median_token_length))
-            .unwrap_or(text);
+    fn encode_one_into(&self, text: &str, max_length: Option<usize>, dst: &mut [f32]) {
         SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            let DenseScratch { ids, acc } = &mut *scratch;
+            let DenseScratch { ids, acc } = &mut *cell.borrow_mut();
+            self.tokenizer.encode_input(text, max_length, ids);
+            self.pool_into(ids, acc, dst);
             ids.clear();
-            self.tokenizer.encode_ids_into(truncated, ids);
-            let res = self.pool_into(ids, max_length, acc, dst);
-            if ids.capacity() > 16_384 {
-                ids.shrink_to(16_384);
-            }
-            res
-        })
+            ids.shrink_to(16_384);
+        });
     }
 
-    /// Mean-pools `ids` — skipping unk tokens, then keeping at most
-    /// `max_tokens` — into `dst`, an already-zeroed `cols`-length slice.
-    fn pool_into(
-        &self,
-        ids: &[u32],
-        max_tokens: Option<usize>,
-        acc: &mut Vec<i32>,
-        dst: &mut [f32],
-    ) -> Result<()> {
-        let mut count = 0_usize;
-        let tokens = ids
-            .iter()
-            .map(|&id| id as usize)
-            .filter(|&tok| Some(tok) != self.unk_token_id)
-            .take(max_tokens.unwrap_or(usize::MAX))
-            .inspect(|_| count += 1);
-
+    /// Mean-pools the rows `ids` into `dst`, an already-zeroed `cols`-length
+    /// slice.
+    fn pool_into(&self, ids: &[u32], acc: &mut Vec<i32>, dst: &mut [f32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let dim = self.cols;
+        // In bounds: loading checks that the tokenizer's IDs fit the table.
+        let start = |id: u32| id as usize * dim;
         match &self.embeddings {
             Embeddings::F32(table) => {
-                for tok in tokens {
-                    for (s, &v) in dst.iter_mut().zip(self.row_f32(table, tok)?) {
-                        *s += v;
+                let table: &[f32] = table;
+                let row = |id: u32| &table[start(id)..][..dim];
+                let mut blocks = ids.chunks_exact(BLOCK);
+                for block in &mut blocks {
+                    add_block(dst, &std::array::from_fn(|k| row(block[k])));
+                }
+                for &id in blocks.remainder() {
+                    for (d, &v) in dst.iter_mut().zip(row(id)) {
+                        *d += v;
                     }
                 }
             }
             Embeddings::I8(table) => {
-                let max_shift = if self.row_shifts.is_some() {
-                    MAX_SHIFT
-                } else {
-                    0
-                };
-                let per_chunk = i32::MAX as usize / (128 << max_shift);
+                let table: &[i8] = table;
+                let row = |id: u32| &table[start(id)..][..dim];
+                let shifts = self.row_shifts.as_deref();
+                let shift = |id: u32| shifts.map_or(0, |s| u32::from(s[id as usize]));
                 acc.clear();
-                acc.resize(self.cols, 0);
-                let mut in_chunk = 0_usize;
-
-                for tok in tokens {
-                    let row = self.row_i8(table, tok)?;
-                    if let Some(shifts) = &self.row_shifts {
-                        let shift = u32::from(shifts.get(tok).copied().unwrap_or(0));
-                        for (a, &v) in acc.iter_mut().zip(row) {
-                            *a += i32::from(v) << shift;
-                        }
-                    } else {
-                        for (a, &v) in acc.iter_mut().zip(row) {
-                            *a += i32::from(v);
+                acc.resize(dim, 0);
+                for ids in ids.chunks(MAX_INT_ROWS) {
+                    let mut blocks = ids.chunks_exact(BLOCK);
+                    for block in &mut blocks {
+                        let rows = std::array::from_fn(|k| row(block[k]));
+                        if shifts.is_some() {
+                            let by = std::array::from_fn(|k| shift(block[k]));
+                            add_int_block::<true>(acc, &rows, &by);
+                        } else {
+                            add_int_block::<false>(acc, &rows, &[0; BLOCK]);
                         }
                     }
-                    in_chunk += 1;
-                    if in_chunk == per_chunk {
-                        for (d, a) in dst.iter_mut().zip(acc.iter_mut()) {
-                            *d += *a as f32;
-                            *a = 0;
+                    for &id in blocks.remainder() {
+                        let by = shift(id);
+                        for (a, &v) in acc.iter_mut().zip(row(id)) {
+                            *a += i32::from(v) << by;
                         }
-                        in_chunk = 0;
                     }
-                }
-
-                if in_chunk > 0 {
-                    for (d, &a) in dst.iter_mut().zip(acc.iter()) {
-                        *d += a as f32;
+                    for (d, a) in dst.iter_mut().zip(acc.iter_mut()) {
+                        *d += std::mem::take(a) as f32;
                     }
                 }
                 if let Some(col_scales) = &self.col_scales {
@@ -797,25 +730,17 @@ impl StaticModel {
             }
         }
 
-        if count == 0 {
-            return Ok(());
-        }
-        let inv = 1.0 / count as f32;
-        let scale = if self.normalize {
-            let raw_sq: f32 = dst.iter().map(|&v| v * v).sum();
-            let mean_sq = raw_sq * inv * inv;
-            if mean_sq > 1e-12 {
-                raw_sq.sqrt().recip()
-            } else {
-                inv
+        let inv = 1.0 / ids.len() as f32;
+        let mut scale = inv;
+        if self.normalize {
+            let sum_sq = sum_of_squares(dst);
+            if sum_sq * inv * inv > 1e-12 {
+                scale = sum_sq.sqrt().recip();
             }
-        } else {
-            inv
-        };
+        }
         for x in dst.iter_mut() {
             *x *= scale;
         }
-        Ok(())
     }
 
     pub fn dim(&self) -> usize {
@@ -828,7 +753,7 @@ impl StaticModel {
         self.normalize
     }
     pub fn median_token_length(&self) -> usize {
-        self.median_token_length
+        self.tokenizer.median_token_length()
     }
     pub fn is_quantized(&self) -> bool {
         matches!(self.embeddings, Embeddings::I8(_))
@@ -836,6 +761,56 @@ impl StaticModel {
     pub fn default_max_length(&self) -> Option<usize> {
         self.default_max_length
     }
+}
+
+/// Rows added per pass over the accumulator.
+const BLOCK: usize = 8;
+
+/// Most int8 rows whose shifted sum cannot overflow an `i32` accumulator.
+const MAX_INT_ROWS: usize = i32::MAX as usize / (128 << MAX_SHIFT) / BLOCK * BLOCK;
+
+/// `sum += rows[0] + rows[1] + ...`, added left to right, so the result is the
+/// same as adding one row at a time.
+#[inline(always)]
+fn add_block(sum: &mut [f32], rows: &[&[f32]; BLOCK]) {
+    let n = sum.len();
+    let rows = rows.map(|row| &row[..n]);
+    for (j, s) in sum.iter_mut().enumerate() {
+        *s = rows.iter().fold(*s, |s, row| s + row[j]);
+    }
+}
+
+/// `acc += (rows[0] << shifts[0]) + ...`. A block is summed in 16 bits, twice
+/// the SIMD width of the accumulator: 8 * (128 << 4) fits.
+#[inline(always)]
+fn add_int_block<const SHIFTED: bool>(
+    acc: &mut [i32],
+    rows: &[&[i8]; BLOCK],
+    shifts: &[u32; BLOCK],
+) {
+    const { assert!(BLOCK << (7 + MAX_SHIFT) <= i16::MAX as usize) };
+    let n = acc.len();
+    let rows = rows.map(|row| &row[..n]);
+    for (j, a) in acc.iter_mut().enumerate() {
+        let mut sum = 0_i16;
+        for k in 0..BLOCK {
+            let v = i16::from(rows[k][j]);
+            sum += if SHIFTED { v << shifts[k] } else { v };
+        }
+        *a += i32::from(sum);
+    }
+}
+
+/// Sums in independent lanes, which the compiler can vectorize.
+fn sum_of_squares(xs: &[f32]) -> f32 {
+    let mut lanes = [0.0_f32; 16];
+    let (chunks, tail) = xs.as_chunks::<16>();
+    for chunk in chunks {
+        for (lane, x) in lanes.iter_mut().zip(chunk) {
+            *lane += x * x;
+        }
+    }
+    lanes.iter().sum::<f32>() + tail.iter().map(|x| x * x).sum::<f32>()
 }
 
 /// Int8 quantization with one scale per column and a power-of-two scale per
@@ -994,7 +969,10 @@ mod tests {
     fn assert_close(actual: &[f32], expected: &[f32]) {
         assert_eq!(actual.len(), expected.len());
         for (a, e) in actual.iter().zip(expected) {
-            assert!((a - e).abs() < 1e-5, "expected {expected:?}, got {actual:?}");
+            assert!(
+                (a - e).abs() < 1e-5,
+                "expected {expected:?}, got {actual:?}"
+            );
         }
     }
 
@@ -1035,8 +1013,7 @@ mod tests {
     #[test]
     fn metadata_and_mean_pooling() {
         let m = model(false);
-        assert_eq!(m.unk_token_id, Some(0));
-        assert_eq!(m.median_token_length, 5);
+        assert_eq!(m.median_token_length(), 5);
         assert_close(&encode(&m, &["hello world"], None), &[2.0, 3.0]);
         assert_close(&encode(&m, &["hello zzz world"], None), &[2.0, 3.0]);
         assert_close(&encode(&m, &[""], None), &[0.0, 0.0]);
@@ -1051,12 +1028,42 @@ mod tests {
     }
 
     #[test]
-    fn max_tokens_truncates_after_unk_removal() {
+    fn unk_tokens_count_towards_max_length() {
         let m = model(false);
-        let mut dst = vec![0.0_f32; 2];
-        let mut acc = Vec::new();
-        m.pool_into(&[0, 3], Some(1), &mut acc, &mut dst).unwrap();
-        assert_close(&dst, &[5.0, 6.0]);
+        assert_close(&encode(&m, &["zz foo world"], Some(2)), &[5.0, 6.0]);
+        assert_close(&encode(&m, &["zz foo"], Some(1)), &[0.0, 0.0]);
+    }
+
+    /// Blocks and the rows left over must add up to what one row at a time does.
+    #[test]
+    fn block_pooling_matches_one_row_at_a_time() {
+        let (rows, cols) = (4, 21);
+        let raw: Vec<i8> = (0..rows * cols).map(|i| (i * 37 % 255) as i8).collect();
+        let tokenizer = || FastWordPiece::from_json_bytes(TOKENIZER_JSON.as_bytes()).unwrap();
+        let floats: Vec<f32> = raw.iter().map(|&v| f32::from(v) / 8.0).collect();
+        let float = StaticModel::from_owned(tokenizer(), floats, rows, cols, false).unwrap();
+        let int = StaticModel::from_owned_i8(tokenizer(), raw, rows, cols, false).unwrap();
+        for m in [&float, &int, &float.clone().quantize_int8()] {
+            let one = |id: u32| {
+                let mut out = vec![0.0; cols];
+                m.pool_into(&[id], &mut Vec::new(), &mut out);
+                out
+            };
+            for len in [1, 7, 8, 9, 16, 29] {
+                let ids: Vec<u32> = (0..len).map(|i| i * 7 % 4).collect();
+                let mut got = vec![0.0; cols];
+                m.pool_into(&ids, &mut Vec::new(), &mut got);
+                let mut want = vec![0.0; cols];
+                for row in ids.iter().map(|&id| one(id)) {
+                    for (w, v) in want.iter_mut().zip(row) {
+                        *w += v / len as f32;
+                    }
+                }
+                for (g, w) in got.iter().zip(&want) {
+                    assert!((g - w).abs() < 1e-3, "len {len}: {g} != {w}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1074,8 +1081,9 @@ mod tests {
             .collect();
         let model_bytes = make_safetensors(&[("embeddings", "I8", vec![4, 2], &raw_i8)]);
         let config_bytes = br#"{"normalize": false, "max_length": 8192}"#;
-        let m = StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &model_bytes, config_bytes, None)
-            .unwrap();
+        let m =
+            StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &model_bytes, config_bytes, None)
+                .unwrap();
         assert!(m.is_quantized());
         assert_eq!(m.default_max_length(), Some(8192));
         assert_close(&encode(&m, &["hello world"], None), &[20.0, 30.0]);
@@ -1119,8 +1127,7 @@ mod tests {
         let m = StaticModel::from_owned_i8(tokenizer, vec![-128; 8], 4, 2, false).unwrap();
         let mut dst = vec![0.0_f32; 2];
         let mut acc = Vec::new();
-        m.pool_into(&vec![1_u32; 20_000_000], None, &mut acc, &mut dst)
-            .unwrap();
+        m.pool_into(&vec![1_u32; 20_000_000], &mut acc, &mut dst);
         assert!((dst[0] + 128.0).abs() < 1e-3 && (dst[1] + 128.0).abs() < 1e-3);
     }
 
@@ -1148,7 +1155,10 @@ mod tests {
         let none_cfg: Value = serde_json::from_str(r#"{}"#).unwrap();
         let null_cfg: Value = serde_json::from_str(r#"{"max_length": null}"#).unwrap();
         let num_cfg: Value = serde_json::from_str(r#"{"max_length": 8192}"#).unwrap();
-        assert_eq!(config_max_length(&none_cfg).unwrap(), Some(DEFAULT_MAX_LENGTH));
+        assert_eq!(
+            config_max_length(&none_cfg).unwrap(),
+            Some(DEFAULT_MAX_LENGTH)
+        );
         assert_eq!(config_max_length(&null_cfg).unwrap(), None);
         assert_eq!(config_max_length(&num_cfg).unwrap(), Some(8192));
 
@@ -1165,36 +1175,38 @@ mod tests {
         assert!(config_max_length(&huge_cfg).is_err());
         assert!(normalize_token(Some("bad\ntoken")).is_err());
         assert_eq!(normalize_token(Some("   ")).unwrap(), None);
-        assert_eq!(normalize_token(Some(" hf_ok \t")).unwrap(), Some("hf_ok".to_string()));
+        assert_eq!(
+            normalize_token(Some(" hf_ok \t")).unwrap(),
+            Some("hf_ok".to_string())
+        );
     }
 
     #[test]
     fn validates_rows_and_id_bound_on_load() {
         let raw_zero = [];
         let empty = make_safetensors(&[("embeddings", "F32", vec![0, 2], &raw_zero)]);
-        assert!(StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &empty, br#"{}"#, None).is_err());
+        assert!(
+            StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &empty, br#"{}"#, None).is_err()
+        );
 
         let raw_small = [0_u8; 16];
         let small = make_safetensors(&[("embeddings", "F32", vec![2, 2], &raw_small)]);
-        let err = StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &small, br#"{}"#, None)
-            .unwrap_err();
+        let err =
+            StaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &small, br#"{}"#, None).unwrap_err();
         assert!(err.to_string().contains("token IDs"), "{err}");
     }
 
     #[test]
-    fn sanitize_subfolder_and_truncate_str_edges() {
+    fn sanitize_subfolder_edges() {
         assert_eq!(sanitize_subfolder(None).unwrap(), None);
         assert_eq!(sanitize_subfolder(Some("")).unwrap(), None);
         assert_eq!(sanitize_subfolder(Some("///")).unwrap(), None);
-        assert_eq!(sanitize_subfolder(Some("/sub/dir/")).unwrap(), Some("sub/dir".to_string()));
+        assert_eq!(
+            sanitize_subfolder(Some("/sub/dir/")).unwrap(),
+            Some("sub/dir".to_string())
+        );
         assert!(sanitize_subfolder(Some("../etc")).is_err());
         assert!(sanitize_subfolder(Some("a\\b")).is_err());
         assert!(sanitize_subfolder(Some("a?b")).is_err());
-
-        // Leading whitespace is stripped and words are kept intact past budget.
-        let s = "          hello world internationalization";
-        let cut = truncate_str(s, 1, 5);
-        assert!(cut.starts_with("hello world"), "unexpected cut: {cut:?}");
-        assert!(cut.ends_with("internationalization"), "sliced word: {cut:?}");
     }
 }

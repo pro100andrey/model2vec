@@ -16,6 +16,7 @@ gen-ffi:
 
 # Run all tests
 test:
+	cd native && cargo test
 	dart test
 
 # Run benchmarks

@@ -22,15 +22,15 @@ final class SparseVector {
     return SparseVector._raw(dimension, idxCopy, valCopy);
   }
 
-  SparseVector._raw(this.dimension, Uint32List indices, Float32List values)
-    : indices = indices.asUnmodifiableView(),
-      values = values.asUnmodifiableView();
+  SparseVector._raw(this.dimension, this._indices, this._values)
+    : indices = _indices.asUnmodifiableView(),
+      values = _values.asUnmodifiableView();
 
   /// Builds a [SparseVector] from a map of `tokenId -> weight`.
   ///
   /// Zero-valued entries are dropped and indices are sorted ascending.
   /// Throws [ArgumentError] if [dimension] is not in `1..2147483647`, any key
-  /// is outside `[0, dimension)`, or any value is non-finite.
+  /// is outside `[0, dimension)`, or any value is not finite as a float32.
   factory SparseVector.fromMap(int dimension, Map<int, double> entries) {
     if (dimension <= 0 || dimension > _maxDimension) {
       throw ArgumentError.value(
@@ -41,18 +41,22 @@ final class SparseVector {
     }
 
     final kept = <MapEntry<int, double>>[];
+    final float32 = Float32List(1);
     for (final entry in entries.entries) {
       if (entry.key < 0 || entry.key >= dimension) {
         throw RangeError.range(entry.key, 0, dimension - 1, 'index');
       }
-      if (!entry.value.isFinite) {
+      // Judge the value as stored: a tiny double rounds to zero and a huge one
+      // to infinity.
+      float32[0] = entry.value;
+      if (!float32[0].isFinite) {
         throw ArgumentError.value(
           entry.value,
           'entries[${entry.key}]',
           'must be finite',
         );
       }
-      if (entry.value != 0.0) {
+      if (float32[0] != 0.0) {
         kept.add(entry);
       }
     }
@@ -133,6 +137,10 @@ final class SparseVector {
   /// Weight values aligned one-to-one with [indices].
   final Float32List values;
 
+  // The lists behind the views, for loops that cannot afford a view's checks.
+  final Uint32List _indices;
+  final Float32List _values;
+
   /// Number of stored non-zero entries.
   int get nnz => indices.length;
 
@@ -156,10 +164,10 @@ final class SparseVector {
     var sum = 0.0;
     var i = 0;
     var j = 0;
-    final aIdx = indices;
-    final bIdx = other.indices;
-    final aVal = values;
-    final bVal = other.values;
+    final aIdx = _indices;
+    final bIdx = other._indices;
+    final aVal = _values;
+    final bVal = other._values;
 
     while (i < aIdx.length && j < bIdx.length) {
       final ai = aIdx[i];
@@ -279,6 +287,12 @@ final class SparseVector {
   @override
   String toString() => 'SparseVector(dimension: $dimension, nnz: $nnz)';
 }
+
+/// Package-internal access to the lists behind [SparseVector.indices] and
+/// [SparseVector.values]. Callers must not modify them.
+({Uint32List indices, Float32List values}) sparseVectorLists(
+  SparseVector vector,
+) => (indices: vector._indices, values: vector._values);
 
 /// Package-internal zero-copy constructor for already-validated native slices.
 SparseVector sparseVectorFromOwned(

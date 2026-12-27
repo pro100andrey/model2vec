@@ -7,6 +7,9 @@ replaces the heavy `tokenizers` + C `onig_sys` dependency tree with a pure-Rust,
 zero-copy `mmap` engine (`FastWordPiece`).
 
 - **Breaking changes**:
+  - **Embeddings stored with 2.x must be recomputed.** Blink vectors live in a
+    different space than those of the removed models, so the two cannot be
+    compared.
   - Removed legacy Potion model support (`weights`/`mapping` tensors, `float16`
     embedding tables, `config_sentence_transformers.json`, `0_StaticEmbedding/`
     layout, and Unigram/BPE tokenizers). Legacy inputs now fail with a clear
@@ -23,20 +26,29 @@ zero-copy `mmap` engine (`FastWordPiece`).
     `init_embedder_from_bytes` takes `normalize`,
     `generate_batch_embeddings_advanced` drops unused `batch_size`,
     `encode_sparse_*` return `out_dim` atomically, plus `get_model_info` and
-    `get_sparse_load_progress` / `reset_sparse_load_progress`).
+    `get_sparse_load_progress` / `reset_sparse_load_progress`). Texts are now
+    passed as UTF-8 bytes with explicit lengths instead of NUL-terminated
+    strings.
+  - `maxLength` now truncates exactly like the Python `model2vec`: the text is
+    cut to `maxLength` × the median token length in characters, tokenized, cut
+    to `maxLength` tokens, and only then are unknown tokens dropped.
 - **Performance & memory optimizations**:
   - **Zero-copy `mmap` (`Backing<T>`)** for dense `F32` / `I8` tables and sparse
     `I32` / `F32` CSR arrays (0 MB private heap copy for model weights; OS
     demand-pages only accessed token rows).
-  - **Pure-Rust `FastWordPiece` tokenizer** with streaming zero-`HashMap` JSON
-    vocabulary parsing, double-array byte trie, L1-resident short-piece hash
-    table, flat reverse lookup table for `tokenize()`, and lazily initialized
-    BMP Unicode tables. Eliminates `tokenizers`, `onig_sys` (C), `esaxx-rs`
-    (C++), and `half` from the native build.
+  - **Pure-Rust `FastWordPiece` tokenizer**. The vocabulary is read from the
+    JSON straight into one string arena, indexed by compact hash tables that
+    know which token lengths can follow a given prefix. Unicode tables are
+    filled 256 code points at a time, on first use. Eliminates `tokenizers`,
+    `onig_sys` (C), `esaxx-rs` (C++), and `half` from the native build.
   - **Streaming `quantizeInt8`** directly over `mmap` without allocating an
     intermediate `Vec<f32>`.
   - **Thread-local scratch token-ID buffers** on single and parallel batch
     encoding.
+  - **Faster search**: `EmbeddingIndex` keeps vectors in contiguous blocks and
+    scores them with SIMD (int8 vectors without dequantizing them first),
+    `SparseIndex` keeps postings in typed arrays, and both select the top
+    results without sorting every score. The `toBytes` formats are unchanged.
   - **Fast-path local Hugging Face cache check** before constructing
     `ApiBuilder` / TLS on warm-cache loads.
 - **Native INT8, Shimmer & HF auth**:
@@ -53,6 +65,14 @@ zero-copy `mmap` engine (`FastWordPiece`).
     `~/.cache/huggingface/token`, retry unauthenticated once when an ambient
     token returns `HTTP 401` on a public repo, and preserve the full error chain
     (`{e:#}`).
+- **Fixes**:
+  - Builds on macOS 27, which refuses to load the stripped libraries cargo
+    produces by default (`mis-aligned LINKEDIT string pool`).
+  - An Apple silicon Mac asked for an x64 macOS library now builds x64 instead
+    of returning an arm64 one.
+  - A NUL character no longer cuts off the rest of the text.
+  - A `tokenizer.json` that gives two tokens the same ID is rejected instead of
+    loading with one of them unreachable.
 
 ### Migrating from 2.x to 3.0.0
 
@@ -60,6 +80,7 @@ zero-copy `mmap` engine (`FastWordPiece`).
 | --- | ----- |
 | `potion-*` / `F16` / `weights`+`mapping` models | `minishlab/blink-8M`, `blink-multilingual-64M`, `blink-code-16M` (and `-int8` variants) |
 | `maxLength: 512` (non-nullable default) | `maxLength: null` (defaults to `config.json`, e.g. `8192` on Blink, `2048` on Shimmer) |
+| Embeddings stored with a 2.x model | Recompute them with the new model |
 | Dense-only retrieval | Dense `Model2Vec` + `EmbeddingIndex` and sparse `SparseModel2Vec` + `SparseIndex` side-by-side |
 | Float-only native weights | Native `int8` weights (`blink-*-int8`) or `loadModel(..., quantizeInt8: true)` |
 | `Model2Vec.embeddingDimension` | `Model2Vec.dimension` (alias) or `Model2Vec.embeddingDimension` |

@@ -1,33 +1,28 @@
 //! Pure-Rust WordPiece tokenizer for Blink and Shimmer models.
 //!
-//! Replaces the heavy `tokenizers` + C `onig_sys` dependency tree with a
-//! streaming zero-`HashMap` JSON loader, double-array byte trie, L1-resident
-//! short-piece hash table, compact flat reverse table for `tokenize()`, and
-//! lazily initialized BMP Unicode tables (0 ms overhead on ASCII-only workloads
-//! and during `loadModel`).
+//! `tokenizer.json` is parsed in one pass into [`Pieces`], ASCII words are
+//! looked up as packed 16-byte keys, and the Unicode tables behind everything
+//! else are filled 256 characters at a time, when a text first needs them.
+//!
+//! The BERT normalization and the ASCII fast path derive from `model2vec-rs`
+//! (Copyright (c) 2025 The Minish Lab, MIT); see `LICENSE`.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::de::{DeserializeSeed, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::value::RawValue;
 use unicode_categories::UnicodeCategories;
 use unicode_normalization_alignments::char::canonical_combining_class;
 use unicode_normalization_alignments::UnicodeNormalization;
 
-use crate::piece_table::{self, PieceTable, KEY_BYTES};
-use crate::trie::{DoubleArrayTrie, NONE};
+use crate::pieces::{self, AddedTokens, PieceMap, Pieces, Span, KEY_BYTES, MAX_TOKEN_ID};
 
-/// Maximum supported WordPiece token ID.
-///
-/// Guards the flat reverse-lookup table allocation against OOM aborts on
-/// untrusted `tokenizer.json`, keeps IDs positive in `i32` (for the
-/// single-byte fast path) and 32-bit `usize`, and never collides with
-/// `DoubleArrayTrie::NONE` (`u32::MAX`).
-pub(crate) const MAX_TOKEN_ID: u32 = 4_194_303;
+/// Leading bytes that select which piece lengths to try; see [`PieceMap`].
+const HEAD: usize = 4;
 
 thread_local! {
     static NORMALIZED: RefCell<String> = const { RefCell::new(String::new()) };
@@ -36,17 +31,17 @@ thread_local! {
 /// The parts of `tokenizer.json` needed for the Blink/Shimmer WordPiece pipeline.
 #[derive(Deserialize)]
 struct TokenizerJson<'a> {
-    #[serde(default)]
-    added_tokens: Vec<AddedTokenJson>,
+    #[serde(borrow, default)]
+    added_tokens: Vec<AddedTokenJson<'a>>,
     normalizer: Option<NormalizerJson>,
     pre_tokenizer: Option<PreTokenizerJson>,
-    #[serde(borrow)]
-    model: ModelJson<'a>,
+    model: ModelJson,
 }
 
 #[derive(Deserialize)]
-struct AddedTokenJson {
-    content: String,
+struct AddedTokenJson<'a> {
+    #[serde(borrow)]
+    content: Cow<'a, str>,
     #[serde(default)]
     single_word: bool,
     #[serde(default)]
@@ -76,145 +71,116 @@ struct PreTokenizerJson {
 }
 
 #[derive(Deserialize)]
-struct ModelJson<'a> {
+struct ModelJson {
     #[serde(rename = "type")]
     kind: Option<String>,
     unk_token: Option<String>,
     continuing_subword_prefix: Option<String>,
     max_input_chars_per_word: Option<usize>,
-    #[serde(borrow)]
-    vocab: Option<&'a RawValue>,
+    vocab: Option<Vocab>,
 }
 
-/// Streaming vocabulary table: one contiguous UTF-8 byte arena plus entries
-/// `(offset, len, id, order)` sorted lexicographically with last-duplicate win.
-struct VocabArena {
-    arena: Vec<u8>,
-    entries: Vec<(u32, u32, u32, u32)>,
+/// The `vocab` object of a WordPiece model, streamed straight into [`Pieces`].
+#[derive(Default)]
+struct Vocab {
+    pieces: Pieces,
+    /// Token IDs in file order; a repeated key appears once per occurrence.
+    order: Vec<u32>,
 }
 
-impl VocabArena {
-    fn from_raw(raw: &RawValue) -> Result<Self> {
-        let s = raw.get();
-        let mut data = VocabArena {
-            arena: Vec::with_capacity(s.len() / 2),
-            entries: Vec::new(),
-        };
-        let mut de = serde_json::Deserializer::from_str(s);
-        de.deserialize_map(VocabVisitor(&mut data))
-            .context("failed to parse tokenizer vocabulary")?;
-
-        let arena = &data.arena;
-        data.entries.sort_unstable_by(|a, b| {
-            let sa = &arena[a.0 as usize..(a.0 + a.1) as usize];
-            let sb = &arena[b.0 as usize..(b.0 + b.1) as usize];
-            sa.cmp(sb).then_with(|| b.3.cmp(&a.3))
-        });
-        data.entries.dedup_by(|a, b| {
-            let sa = &arena[a.0 as usize..(a.0 + a.1) as usize];
-            let sb = &arena[b.0 as usize..(b.0 + b.1) as usize];
-            sa == sb
-        });
-        Ok(data)
-    }
-
-    fn slice(&self, off: u32, len: u32) -> &[u8] {
-        &self.arena[off as usize..(off + len) as usize]
-    }
-
-    fn get(&self, key: &[u8]) -> Option<u32> {
-        let arena = &self.arena;
-        self.entries
-            .binary_search_by(|e| arena[e.0 as usize..(e.0 + e.1) as usize].cmp(key))
-            .ok()
-            .map(|idx| self.entries[idx].2)
+impl<'de> Deserialize<'de> for Vocab {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        deserializer.deserialize_any(VocabVisitor)
     }
 }
 
-struct PushStr<'a>(&'a mut Vec<u8>);
+struct VocabVisitor;
 
-impl<'de> DeserializeSeed<'de> for PushStr<'_> {
-    type Value = (u32, u32);
-
-    fn deserialize<D: serde::Deserializer<'de>>(
-        self,
-        deserializer: D,
-    ) -> std::result::Result<Self::Value, D::Error> {
-        struct StrVisitor<'a>(&'a mut Vec<u8>);
-
-        impl serde::de::Visitor<'_> for StrVisitor<'_> {
-            type Value = (u32, u32);
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a vocabulary token string")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                let off = u32::try_from(self.0.len()).map_err(E::custom)?;
-                let len = u32::try_from(v.len()).map_err(E::custom)?;
-                self.0.extend_from_slice(v.as_bytes());
-                Ok((off, len))
-            }
-        }
-
-        deserializer.deserialize_str(StrVisitor(self.0))
-    }
-}
-
-struct VocabVisitor<'a>(&'a mut VocabArena);
-
-impl<'de> Visitor<'de> for VocabVisitor<'_> {
-    type Value = ();
+impl<'de> Visitor<'de> for VocabVisitor {
+    type Value = Vocab;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a JSON object mapping token strings to integer IDs")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-        let mut order = 0_u32;
-        while let Some((off, len)) = map.next_key_seed(PushStr(&mut self.0.arena))? {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Vocab, A::Error> {
+        use serde::de::Error;
+        let mut vocab = Vocab::default();
+        while let Some(span) = map.next_key_seed(PushText(&mut vocab.pieces))? {
             let id: u32 = map.next_value()?;
             if id > MAX_TOKEN_ID {
-                return Err(serde::de::Error::custom(format!(
+                return Err(A::Error::custom(format!(
                     "vocabulary token ID {id} exceeds maximum supported {MAX_TOKEN_ID}"
                 )));
             }
-            self.0.entries.push((off, len, id, order));
-            order = order.wrapping_add(1);
+            if !vocab.pieces.bind(id, span) {
+                return Err(A::Error::custom(format!(
+                    "vocabulary token ID {id} belongs to more than one token"
+                )));
+            }
+            vocab.order.push(id);
         }
-        Ok(())
+        Ok(vocab)
+    }
+
+    /// Unigram models store an array here. Skip it, so that loading one fails
+    /// on the model type rather than on the shape of its vocabulary.
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vocab, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Vocab::default())
     }
 }
 
-/// Pure-Rust, IDs-only-first WordPiece tokenizer with a flat reverse table for
-/// `tokenize()`.
+/// Stores a JSON string in the arena without an owned copy in between.
+struct PushText<'a>(&'a mut Pieces);
+
+impl<'de> DeserializeSeed<'de> for PushText<'_> {
+    type Value = Span;
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<Span, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for PushText<'_> {
+    type Value = Span;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a vocabulary token string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Span, E> {
+        self.0
+            .push_text(v)
+            .ok_or_else(|| E::custom("vocabulary exceeds 4 GiB"))
+    }
+}
+
+/// WordPiece tokenizer that produces token IDs.
 #[derive(Debug, Clone)]
 pub struct FastWordPiece {
-    vocab: DoubleArrayTrie,
-    continuation: u32,
-    first: PieceTable,
-    cont: PieceTable,
+    pieces: Pieces,
+    /// Pieces that can start a word.
+    first: PieceMap,
+    /// Pieces that can continue one, keyed without their `##` prefix.
+    cont: PieceMap,
     byte_class: [u8; 256],
     fast_limit: usize,
-    single_byte: [i32; 128],
-    unk_id: Option<u32>,
+    unk_id: u32,
     max_input_chars_per_word: usize,
     norm: BertFlags,
     fixed_length: Option<usize>,
-    added_tokens: DoubleArrayTrie,
-    added_token_first_bytes: [bool; 256],
-    norm_added_tokens: DoubleArrayTrie,
-    norm_added_first_bytes: [bool; 256],
-    has_norm_added: bool,
-    rev_offsets: Box<[u32]>,
-    rev_bytes: Box<[u8]>,
-    id_bound: usize,
+    added: AddedTokens,
+    /// Added tokens matched after normalization rather than before it.
+    norm_added: AddedTokens,
     median_token_length: usize,
 }
 
 impl FastWordPiece {
-    /// Parses `tokenizer.json` directly into [`FastWordPiece`] with zero
-    /// `HashMap` allocations and no `tokenizers` crate.
+    /// Builds the tokenizer described by the contents of `tokenizer.json`.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
         let json: TokenizerJson =
             serde_json::from_slice(bytes).context("failed to parse tokenizer.json")?;
@@ -262,16 +228,12 @@ impl FastWordPiece {
             lowercase,
         };
 
-        let raw_vocab = model
+        let Vocab { mut pieces, order } = model
             .vocab
             .ok_or_else(|| anyhow!("WordPiece model is missing vocab"))?;
-        let mut vocab = VocabArena::from_raw(raw_vocab)?;
         let unk_token = model
             .unk_token
             .ok_or_else(|| anyhow!("WordPiece model is missing unk_token"))?;
-        let unk_id = vocab
-            .get(unk_token.as_bytes())
-            .ok_or_else(|| anyhow!("unk_token '{unk_token}' not found in vocab"))?;
         let continuing_subword_prefix = model
             .continuing_subword_prefix
             .ok_or_else(|| anyhow!("WordPiece model is missing continuing_subword_prefix"))?;
@@ -279,200 +241,81 @@ impl FastWordPiece {
             .max_input_chars_per_word
             .ok_or_else(|| anyhow!("WordPiece model is missing max_input_chars_per_word"))?;
 
+        // Both indexes are complete before added tokens join `pieces`: words
+        // are only ever split into vocabulary tokens. For a repeated JSON key
+        // the last value wins.
+        let mut first = PieceMap::with_capacity(order.len(), pieces.id_bound(), 0, HEAD);
+        let mut replaced = Vec::new();
+        for &id in &order {
+            replaced.extend(first.insert(&pieces, id).filter(|&old| old != id));
+        }
+        let prefix = continuing_subword_prefix.as_str();
+        let continues = |id: &&u32| pieces.get(**id).starts_with(prefix);
+        let count = order.iter().filter(continues).count();
+        let mut cont = PieceMap::with_capacity(count, pieces.id_bound(), prefix.len(), HEAD);
+        for &id in order.iter().filter(continues) {
+            cont.insert(&pieces, id);
+        }
+        for id in replaced {
+            pieces.unbind(id);
+        }
+        let unk_id = first
+            .get(&pieces, unk_token.as_bytes())
+            .ok_or_else(|| anyhow!("unk_token '{unk_token}' not found in vocab"))?;
         // Added tokens follow Hugging Face `AddedVocabulary::add_tokens` ID rules:
         // empty tokens are skipped, duplicates are ignored in order, and new IDs
         // count up from `vocab_size` without jumping over sparse base vocab IDs.
-        let vocab_size =
-            u32::try_from(vocab.entries.len()).context("vocabulary size exceeds u32::MAX")?;
-        let mut next_id = vocab_size;
-        let mut used_ids: Option<HashSet<u32>> = None;
-        let mut added_entries: Vec<(u32, u32, u32)> = Vec::with_capacity(json.added_tokens.len());
-        let mut raw_added_entries: Vec<(u32, u32, u32)> = Vec::new();
-        let mut norm_added_entries: Vec<(Vec<u8>, u32)> = Vec::new();
-        let mut seen_added: HashSet<Vec<u8>> = HashSet::with_capacity(json.added_tokens.len());
-        let mut norm_buf = String::new();
-
-        for t in json.added_tokens {
-            if t.content.is_empty() {
+        let mut next_id = (0..pieces.id_bound() as u32)
+            .filter(|&id| pieces.contains(id))
+            .count() as u32;
+        let mut raw_added: Vec<(&str, u32)> = Vec::with_capacity(json.added_tokens.len());
+        let mut norm_added: Vec<(String, u32)> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::with_capacity(json.added_tokens.len());
+        for token in &json.added_tokens {
+            let content = token.content.as_ref();
+            if content.is_empty() {
                 continue;
             }
-            if t.single_word || t.lstrip || t.rstrip {
+            if token.single_word || token.lstrip || token.rstrip {
                 bail!(
-                    "unsupported added_token flags on {:?} (single_word/lstrip/rstrip are not supported)",
-                    t.content
+                    "unsupported added_token flags on {content:?} (single_word/lstrip/rstrip are not supported)"
                 );
             }
-            let content_bytes = t.content.as_bytes();
-            if !seen_added.insert(content_bytes.to_vec()) {
+            if !seen.insert(content) {
                 continue;
             }
-            let (off, len) = match vocab.entries.binary_search_by(|e| {
-                vocab.arena[e.0 as usize..(e.0 + e.1) as usize].cmp(content_bytes)
-            }) {
-                Ok(idx) => {
-                    let e = vocab.entries[idx];
-                    (e.0, e.1)
-                }
-                Err(_) => {
-                    let off = u32::try_from(vocab.arena.len())
-                        .context("tokenizer arena exceeds u32::MAX")?;
-                    let len = u32::try_from(content_bytes.len())
-                        .context("added token exceeds u32::MAX")?;
-                    vocab.arena.extend_from_slice(content_bytes);
-                    (off, len)
-                }
-            };
-            let id = match vocab.get(content_bytes) {
+            let id = match first.get(&pieces, content.as_bytes()) {
                 Some(id) => id,
                 None => {
-                    let used = used_ids
-                        .get_or_insert_with(|| vocab.entries.iter().map(|e| e.2).collect());
-                    while used.contains(&next_id) {
-                        next_id = next_id
-                            .checked_add(1)
-                            .ok_or_else(|| anyhow!("added token id overflow"))?;
+                    while pieces.contains(next_id) {
+                        next_id += 1;
                     }
-                    let assigned = next_id;
-                    used.insert(assigned);
-                    next_id = next_id
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow!("added token id overflow"))?;
-                    assigned
+                    if next_id > MAX_TOKEN_ID {
+                        bail!(
+                            "added_token {content:?} ID {next_id} exceeds maximum supported {MAX_TOKEN_ID}"
+                        );
+                    }
+                    let span = pieces
+                        .push_text(content)
+                        .ok_or_else(|| anyhow!("vocabulary exceeds 4 GiB"))?;
+                    pieces.bind(next_id, span);
+                    next_id
                 }
             };
-            if id > MAX_TOKEN_ID {
-                bail!(
-                    "added_token {:?} ID {id} exceeds maximum supported {MAX_TOKEN_ID}",
-                    t.content
-                );
-            }
-            added_entries.push((off, len, id));
-            if t.normalized {
-                norm_buf.clear();
-                bert_flags.normalize_full(&t.content, &mut norm_buf);
-                if !norm_buf.is_empty() {
-                    norm_added_entries.push((norm_buf.as_bytes().to_vec(), id));
-                }
+            if token.normalized {
+                let mut normalized = String::new();
+                bert_flags.normalize_full(content, &mut normalized);
+                norm_added.push((normalized, id));
             } else {
-                raw_added_entries.push((off, len, id));
+                raw_added.push((content, id));
             }
         }
-        drop(seen_added);
-
-        let id_bound = vocab
-            .entries
-            .iter()
-            .map(|e| e.2)
-            .chain(added_entries.iter().map(|e| e.2))
-            .max()
-            .map_or(0, |id| id as usize + 1);
-
-        // Compute median token char length over unique vocab + new added tokens.
-        let mut lens = Vec::with_capacity(vocab.entries.len() + added_entries.len());
-        for &(off, len, _, _) in &vocab.entries {
-            let s = std::str::from_utf8(vocab.slice(off, len)).unwrap_or_default();
-            lens.push(s.chars().count());
-        }
-        for &(off, len, _) in &added_entries {
-            let bytes = vocab.slice(off, len);
-            if vocab.get(bytes).is_none() {
-                let s = std::str::from_utf8(bytes).unwrap_or_default();
-                lens.push(s.chars().count());
-            }
-        }
-        let median_token_length = median_from_lengths(&mut lens);
-        drop(lens);
-
-        // Build compact flat reverse lookup table (`id -> &str`).
-        let mut rev_src = vec![(0_u32, 0_u32, false); id_bound];
-        for &(off, len, id, _) in &vocab.entries {
-            if let Some(slot) = rev_src.get_mut(id as usize) {
-                if !slot.2 {
-                    *slot = (off, len, true);
-                }
-            }
-        }
-        for &(off, len, id) in &added_entries {
-            if let Some(slot) = rev_src.get_mut(id as usize) {
-                *slot = (off, len, true);
-            }
-        }
-        let total_rev_bytes: usize = rev_src
-            .iter()
-            .filter(|(_, _, present)| *present)
-            .map(|(_, len, _)| *len as usize)
-            .sum();
-        let mut rev_offsets = Vec::with_capacity(id_bound + 1);
-        let mut rev_bytes = Vec::with_capacity(total_rev_bytes);
-        rev_offsets.push(0);
-        for (off, len, present) in rev_src {
-            if present {
-                rev_bytes.extend_from_slice(vocab.slice(off, len));
-            }
-            rev_offsets.push(rev_bytes.len() as u32);
-        }
-
-        let mut added_token_first_bytes = [false; 256];
-        for &(off, len, _) in &raw_added_entries {
-            if len > 0 {
-                added_token_first_bytes[vocab.arena[off as usize] as usize] = true;
-            }
-        }
-        let added_trie = DoubleArrayTrie::build(
-            raw_added_entries
-                .iter()
-                .map(|&(off, len, id)| (vocab.slice(off, len), id))
-                .collect(),
-        );
-
-        let has_norm_added = !norm_added_entries.is_empty();
-        let mut norm_added_first_bytes = [false; 256];
-        for (bytes, _) in &norm_added_entries {
-            if let Some(&first) = bytes.first() {
-                norm_added_first_bytes[first as usize] = true;
-            }
-        }
-        let norm_added_trie = DoubleArrayTrie::build(
-            norm_added_entries
-                .iter()
-                .map(|(bytes, id)| (bytes.as_slice(), *id))
-                .collect(),
-        );
-
-        let mut single_byte = [-1_i32; 128];
-        for (b, slot) in single_byte.iter_mut().enumerate() {
-            let byte = [b as u8];
-            if let Some(id) = vocab.get(&byte) {
-                *slot = id as i32;
-            }
-        }
-
-        let prefix_bytes = continuing_subword_prefix.as_bytes();
-        let first = PieceTable::build(
-            vocab
-                .entries
-                .iter()
-                .map(|&(off, len, id, _)| (vocab.slice(off, len), id)),
-        );
-        let cont_pieces = PieceTable::build(vocab.entries.iter().filter_map(|&(off, len, id, _)| {
-            vocab
-                .slice(off, len)
-                .strip_prefix(prefix_bytes)
-                .map(|rest| (rest, id))
-        }));
-        let vocab_trie = DoubleArrayTrie::build(
-            vocab
-                .entries
-                .iter()
-                .map(|&(off, len, id, _)| (vocab.slice(off, len), id))
-                .collect(),
-        );
-        let continuation = vocab_trie.walk(prefix_bytes);
-        let cont = if continuation == NONE {
-            PieceTable::build([])
-        } else {
-            cont_pieces
-        };
+        let too_long = || anyhow!("added tokens exceed 4 GiB");
+        let added = AddedTokens::build(raw_added).ok_or_else(too_long)?;
+        let norm_added = norm_added.iter().map(|(s, id)| (s.as_str(), *id)).collect();
+        let norm_added = AddedTokens::build(norm_added).ok_or_else(too_long)?;
+        pieces.shrink();
+        let median_token_length = pieces.median_chars();
 
         let mut byte_class = [GENERAL; 256];
         for (b, class) in byte_class.iter_mut().enumerate().take(0x80) {
@@ -486,35 +329,29 @@ impl FastWordPiece {
             .min(fixed_length.unwrap_or(usize::MAX));
 
         Ok(FastWordPiece {
-            vocab: vocab_trie,
-            continuation,
+            pieces,
             first,
             cont,
             byte_class,
             fast_limit,
-            single_byte,
-            unk_id: Some(unk_id),
+            unk_id,
             max_input_chars_per_word,
             norm: bert_flags,
             fixed_length,
-            added_tokens: added_trie,
-            added_token_first_bytes,
-            norm_added_tokens: norm_added_trie,
-            norm_added_first_bytes,
-            has_norm_added,
-            rev_offsets: rev_offsets.into_boxed_slice(),
-            rev_bytes: rev_bytes.into_boxed_slice(),
-            id_bound,
+            added,
+            norm_added,
             median_token_length,
         })
     }
 
+    /// One past the largest token ID the tokenizer can produce.
     pub fn id_bound(&self) -> usize {
-        self.id_bound
+        self.pieces.id_bound()
     }
 
-    pub fn unk_id(&self) -> Option<usize> {
-        self.unk_id.map(|id| id as usize)
+    #[cfg(test)]
+    pub fn unk_id(&self) -> u32 {
+        self.unk_id
     }
 
     pub fn median_token_length(&self) -> usize {
@@ -522,13 +359,7 @@ impl FastWordPiece {
     }
 
     pub fn id_to_token(&self, id: u32) -> &str {
-        let idx = id as usize;
-        if idx + 1 >= self.rev_offsets.len() {
-            return "";
-        }
-        let start = self.rev_offsets[idx] as usize;
-        let end = self.rev_offsets[idx + 1] as usize;
-        std::str::from_utf8(&self.rev_bytes[start..end]).unwrap_or("")
+        self.pieces.get(id)
     }
 
     /// Tokenizes `text` into borrowed vocabulary strings (including unk tokens).
@@ -538,61 +369,52 @@ impl FastWordPiece {
         ids.into_iter().map(|id| self.id_to_token(id)).collect()
     }
 
+    /// Replaces `out` with the token IDs the model reads for `text`.
+    ///
+    /// With a `max_length`, the text is first cut to `max_length` times the
+    /// median token length in characters, and the IDs to `max_length`; unk
+    /// tokens count towards both and are dropped last. This is the order
+    /// `model2vec` uses, and embeddings only match its own if it is kept.
+    pub fn encode_input(&self, text: &str, max_length: Option<usize>, out: &mut Vec<u32>) {
+        out.clear();
+        let text = max_length.map_or(text, |max| {
+            truncate_chars(text, max.saturating_mul(self.median_token_length))
+        });
+        self.encode_ids_into(text, out);
+        out.truncate(max_length.unwrap_or(usize::MAX));
+        out.retain(|&id| id != self.unk_id);
+    }
+
     /// Appends token IDs for `text` into `out`.
     pub fn encode_ids_into(&self, text: &str, out: &mut Vec<u32>) {
         NORMALIZED.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            self.encode_ids_with(text, out, &mut scratch);
-            if scratch.capacity() > 64 * 1024 {
-                scratch.shrink_to(64 * 1024);
+            let mut start = 0;
+            while let Some((hit, end, id)) = self.added.next_match(text.as_bytes(), start) {
+                self.encode_span(&text[start..hit], out, &mut scratch);
+                out.push(id);
+                start = end;
             }
+            self.encode_span(&text[start..], out, &mut scratch);
+            scratch.clear();
+            scratch.shrink_to(64 * 1024);
         });
-    }
-
-    fn encode_ids_with(&self, text: &str, out: &mut Vec<u32>, scratch: &mut String) {
-        let bytes = text.as_bytes();
-        let mut start = 0;
-        let mut i = 0;
-        while i < text.len() {
-            let hit = self.added_token_first_bytes[bytes[i] as usize]
-                .then(|| self.added_tokens.longest_prefix(0, &bytes[i..]))
-                .flatten();
-            match hit {
-                Some((id, len)) => {
-                    self.encode_span(&text[start..i], out, scratch);
-                    out.push(id);
-                    i += len;
-                    start = i;
-                }
-                None => i += text[i..].chars().next().map_or(1, char::len_utf8),
-            }
-        }
-        self.encode_span(&text[start..], out, scratch);
     }
 
     fn encode_span(&self, span: &str, out: &mut Vec<u32>, normalized: &mut String) {
         if span.is_empty() {
             return;
         }
-        if self.has_norm_added {
+        if !self.norm_added.is_empty() {
             normalized.clear();
             self.norm.normalize_full(span, normalized);
-            let bytes = normalized.as_bytes();
             let mut start = 0;
-            let mut i = 0;
-            while i < normalized.len() {
-                let hit = self.norm_added_first_bytes[bytes[i] as usize]
-                    .then(|| self.norm_added_tokens.longest_prefix(0, &bytes[i..]))
-                    .flatten();
-                match hit {
-                    Some((id, len)) => {
-                        self.encode_normalized(&normalized[start..i], out);
-                        out.push(id);
-                        i += len;
-                        start = i;
-                    }
-                    None => i += normalized[i..].chars().next().map_or(1, char::len_utf8),
-                }
+            while let Some((hit, end, id)) =
+                self.norm_added.next_match(normalized.as_bytes(), start)
+            {
+                self.encode_normalized(&normalized[start..hit], out);
+                out.push(id);
+                start = end;
             }
             self.encode_normalized(&normalized[start..], out);
             return;
@@ -644,27 +466,24 @@ impl FastWordPiece {
                 },
             }
 
-            let raw = piece_table::load(bytes, i);
-            let (mut n, lowered) = piece_table::scan_alnum(raw);
+            let raw = pieces::load(bytes, i);
+            let (mut n, lowered) = pieces::scan_alnum(raw);
             let mut lo = if lowercase { lowered } else { raw };
             let mut hi = 0;
             if n == 8 {
-                let raw = piece_table::load(bytes, i + 8);
-                let (m, lowered) = piece_table::scan_alnum(raw);
-                hi = if lowercase { lowered } else { raw } & piece_table::low_bytes(m);
+                let raw = pieces::load(bytes, i + 8);
+                let (m, lowered) = pieces::scan_alnum(raw);
+                hi = if lowercase { lowered } else { raw } & pieces::low_bytes(m);
                 n += m;
             } else {
-                lo &= piece_table::low_bytes(n);
+                lo &= pieces::low_bytes(n);
             }
 
             let end = i + n;
             let whole =
                 end == bytes.len() || matches!(self.byte_class[bytes[end] as usize], SPACE | PUNCT);
             if whole && n <= self.fast_limit {
-                match self.first.get(lo, hi, n) {
-                    Some(id) => out.push(id),
-                    None => self.split_key(lo, hi, n, out),
-                }
+                self.key_to_ids(lo, hi, n, out);
                 i = end;
                 continue;
             }
@@ -705,13 +524,13 @@ impl FastWordPiece {
                 }
             } else if b < 0xE0 {
                 let cp = (((b & 0x1F) as usize) << 6) | (bytes[j + 1] & 0x3F) as usize;
-                let m = &self.norm.char_map()[cp];
+                let m = self.norm.mapped(cp as u32);
                 (m.kind, 2, m.as_str())
             } else if b < 0xF0 {
                 let cp = (((b & 0x0F) as usize) << 12)
                     | (((bytes[j + 1] & 0x3F) as usize) << 6)
                     | (bytes[j + 2] & 0x3F) as usize;
-                let m = &self.norm.char_map()[cp];
+                let m = self.norm.mapped(cp as u32);
                 (m.kind, 3, m.as_str())
             } else {
                 return None;
@@ -739,24 +558,41 @@ impl FastWordPiece {
         Some(j)
     }
 
-    fn split_key(&self, mut lo: u64, mut hi: u64, mut n: usize, out: &mut Vec<u32>) {
-        let mark = out.len();
-        let mut table = &self.first;
-        let mut len = n - 1;
+    /// Encodes a word of `n <= KEY_BYTES` bytes packed in `(lo, hi)`.
+    #[inline(always)]
+    fn key_to_ids(&self, lo: u64, hi: u64, n: usize, out: &mut Vec<u32>) {
+        match self.first.get_key(lo, hi, n) {
+            Some(id) => out.push(id),
+            None => {
+                let mark = out.len();
+                self.split_key(&self.first, (lo, hi), n, n - 1, mark, out);
+            }
+        }
+    }
+
+    /// Splits the `n` bytes packed in a key into pieces, the first one from
+    /// `map` and at most `max` long. When that fails, everything from `mark`
+    /// on is replaced by the unknown token.
+    fn split_key<'a>(
+        &'a self,
+        mut map: &'a PieceMap,
+        (mut lo, mut hi): (u64, u64),
+        mut n: usize,
+        mut max: usize,
+        mark: usize,
+        out: &mut Vec<u32>,
+    ) {
         while n > 0 {
-            let found = (1..=len)
-                .rev()
-                .find_map(|l| table.get_prefix(lo, hi, l).map(|id| (id, l)));
-            let Some((id, l)) = found else {
+            let Some((id, len)) = map.longest_key_prefix(lo, hi, max) else {
                 out.truncate(mark);
-                self.push_unk(out);
+                out.push(self.unk_id);
                 return;
             };
             out.push(id);
-            (lo, hi) = piece_table::shift_out(lo, hi, l);
-            n -= l;
-            len = n;
-            table = &self.cont;
+            (lo, hi) = pieces::drop_prefix(lo, hi, len);
+            n -= len;
+            max = n;
+            map = &self.cont;
         }
     }
 
@@ -771,52 +607,41 @@ impl FastWordPiece {
         self.word_to_ids(word, out);
     }
 
-    fn push_unk(&self, out: &mut Vec<u32>) {
-        if let Some(u) = self.unk_id {
-            out.push(u);
-        }
-    }
-
     fn word_to_ids(&self, word: &str, out: &mut Vec<u32>) {
         if word.len() > self.max_input_chars_per_word
             && word.chars().count() > self.max_input_chars_per_word
         {
-            self.push_unk(out);
+            out.push(self.unk_id);
+            return;
+        }
+        let mut rest = word.as_bytes();
+        if let &[byte] = rest {
+            out.push(self.first.get_byte(byte).unwrap_or(self.unk_id));
             return;
         }
 
-        let bytes = word.as_bytes();
-        if bytes.len() == 1 {
-            let id = self.single_byte[bytes[0] as usize];
-            if id >= 0 {
-                out.push(id as u32);
-            } else {
-                self.push_unk(out);
+        if rest.len() <= pieces::KEY_BYTES {
+            if !rest.is_empty() {
+                let (lo, hi) = pieces::pack(rest);
+                self.key_to_ids(lo, hi, rest.len(), out);
             }
             return;
         }
 
         let mark = out.len();
-        let mut start = 0;
-        while start < bytes.len() {
-            let node = if start == 0 { 0 } else { self.continuation };
-            let found = if node == NONE {
-                None
-            } else {
-                self.vocab.longest_prefix(node, &bytes[start..])
+        let mut map = &self.first;
+        while rest.len() > pieces::KEY_BYTES {
+            let Some((id, len)) = map.longest_prefix(&self.pieces, rest) else {
+                out.truncate(mark);
+                out.push(self.unk_id);
+                return;
             };
-            match found {
-                Some((id, len)) => {
-                    out.push(id);
-                    start += len;
-                }
-                None => {
-                    out.truncate(mark);
-                    self.push_unk(out);
-                    return;
-                }
-            }
+            out.push(id);
+            rest = &rest[len..];
+            map = &self.cont;
         }
+        let n = rest.len();
+        self.split_key(map, pieces::pack(rest), n, n, mark, out);
     }
 
     fn normalize_mixed(&self, input: &str, out: &mut String, resume: bool) -> usize {
@@ -852,13 +677,31 @@ impl FastWordPiece {
     }
 }
 
-fn median_from_lengths(lens: &mut [usize]) -> usize {
-    lens.sort_unstable();
-    let mid = lens.len() / 2;
-    match lens.len() {
-        0 => 1,
-        n if n % 2 == 1 => lens[mid].max(1),
-        _ => ((lens[mid - 1] + lens[mid]) / 2).max(1),
+/// The first `max` characters of `s`.
+fn truncate_chars(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s; // no more bytes than allowed characters
+    }
+    s.char_indices().nth(max).map_or(s, |(end, _)| &s[..end])
+}
+
+/// A table over the Basic Multilingual Plane, filled one page of 256 code
+/// points at a time on first use.
+struct Paged<T: 'static>([OnceLock<Box<[T]>>; 256]);
+
+impl<T> Paged<T> {
+    const fn new() -> Self {
+        Self([const { OnceLock::new() }; 256])
+    }
+
+    /// The entry of `cp <= 0xFFFF`, computed with `entry` if its page is new.
+    #[inline(always)]
+    fn get(&self, cp: u32, entry: impl Fn(u32) -> T) -> &T {
+        let page = self.0[(cp >> 8) as usize].get_or_init(|| {
+            let start = cp & !0xFF;
+            (start..start + 0x100).map(&entry).collect()
+        });
+        &page[(cp & 0xFF) as usize]
     }
 }
 
@@ -892,13 +735,12 @@ impl BertFlags {
     }
 
     fn normalize_unicode(&self, input: &str, out: &mut String) {
-        let classes = self.char_classes();
         let mut rest = input;
         while let Some(first) = rest.chars().next() {
-            let class = classes.get(first as usize).copied().unwrap_or(OTHER);
+            let class = self.class_of(first);
             let end = rest
                 .char_indices()
-                .find(|&(_, c)| classes.get(c as usize).copied().unwrap_or(OTHER) != class)
+                .find(|&(_, c)| self.class_of(c) != class)
                 .map_or(rest.len(), |(i, _)| i);
             let (run, tail) = rest.split_at(end);
             match class {
@@ -951,7 +793,9 @@ impl BertFlags {
     }
 
     fn normalize_other(&self, input: &str, out: &mut String) {
-        let staged = input.chars().flat_map(|c| self.stage(c).into_iter().flatten());
+        let staged = input
+            .chars()
+            .flat_map(|c| self.stage(c).into_iter().flatten());
         if self.strip_accents {
             for (c, _) in staged.nfd() {
                 if c.is_mark_nonspacing() {
@@ -970,9 +814,11 @@ impl BertFlags {
         }
     }
 
-    fn char_map(self) -> &'static [Mapped] {
-        static TABLES: [OnceLock<Box<[Mapped]>>; 16] = [const { OnceLock::new() }; 16];
-        TABLES[self.index()].get_or_init(|| (0..0x10000).map(|cp| self.map_char(cp)).collect())
+    /// How a BMP character maps to its normalized form.
+    #[inline(always)]
+    fn mapped(self, cp: u32) -> &'static Mapped {
+        static TABLES: [Paged<Mapped>; 16] = [const { Paged::new() }; 16];
+        TABLES[self.index()].get(cp, |cp| self.map_char(cp))
     }
 
     fn map_char(self, cp: u32) -> Mapped {
@@ -1015,9 +861,13 @@ impl BertFlags {
             | (self.lowercase as usize) << 3
     }
 
-    fn char_classes(self) -> &'static [u8] {
-        static TABLES: [OnceLock<Box<[u8]>>; 16] = [const { OnceLock::new() }; 16];
-        TABLES[self.index()].get_or_init(|| (0..0x10000).map(|cp| self.classify(cp)).collect())
+    #[inline(always)]
+    fn class_of(self, c: char) -> u8 {
+        static TABLES: [Paged<u8>; 16] = [const { Paged::new() }; 16];
+        match c as u32 {
+            cp @ 0..=0xFFFF => *TABLES[self.index()].get(cp, |cp| self.classify(cp)),
+            _ => OTHER,
+        }
     }
 
     fn classify(self, cp: u32) -> u8 {
@@ -1114,21 +964,22 @@ fn ascii_class(b: u8) -> u8 {
 
 fn char_class(c: char) -> u8 {
     if c.is_whitespace() {
-        1
+        SPACE
     } else if c.is_ascii_punctuation() || c.is_punctuation() {
-        2
+        PUNCT
     } else {
-        0
+        WORD
     }
 }
 
-fn pre_tokenizer_classes() -> &'static [u8] {
-    static TABLE: OnceLock<Box<[u8]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        (0..0x10000)
-            .map(|cp| char::from_u32(cp).map_or(0, char_class))
-            .collect()
-    })
+/// [`char_class`], from a table for BMP characters.
+#[inline(always)]
+fn cached_char_class(c: char) -> u8 {
+    static TABLE: Paged<u8> = Paged::new();
+    match c as u32 {
+        cp @ 0..=0xFFFF => *TABLE.get(cp, |cp| char::from_u32(cp).map_or(WORD, char_class)),
+        _ => char_class(c),
+    }
 }
 
 fn pre_tokenize<'a>(s: &'a str, mut emit: impl FnMut(&'a str)) {
@@ -1140,11 +991,7 @@ fn pre_tokenize<'a>(s: &'a str, mut emit: impl FnMut(&'a str)) {
             (ascii_class(bytes[i]), 1)
         } else {
             let c = s[i..].chars().next().unwrap();
-            let class = pre_tokenizer_classes()
-                .get(c as usize)
-                .copied()
-                .unwrap_or_else(|| char_class(c));
-            (class, c.len_utf8())
+            (cached_char_class(c), c.len_utf8())
         };
         match class {
             1 => {
@@ -1256,8 +1103,9 @@ mod tests {
 
     #[test]
     fn encodes_wordpiece_continuations_added_tokens_and_unk() {
-        let tok = FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
-        assert_eq!(tok.unk_id(), Some(0));
+        let tok =
+            FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
+        assert_eq!(tok.unk_id(), 0);
         assert_eq!(tok.id_bound(), 10);
 
         let mut ids = Vec::new();
@@ -1271,7 +1119,8 @@ mod tests {
 
     #[test]
     fn preserves_accents_when_strip_accents_is_false() {
-        let tok = FastWordPiece::from_json_bytes(test_tokenizer_json(false, None).as_bytes()).unwrap();
+        let tok =
+            FastWordPiece::from_json_bytes(test_tokenizer_json(false, None).as_bytes()).unwrap();
         let mut ids = Vec::new();
         tok.encode_ids_into("Café", &mut ids);
         assert_eq!(ids, vec![6]);
@@ -1279,12 +1128,14 @@ mod tests {
 
     #[test]
     fn enforces_max_input_chars_per_word_and_fixed_length() {
-        let tok = FastWordPiece::from_json_bytes(test_tokenizer_json(true, Some(5)).as_bytes()).unwrap();
+        let tok =
+            FastWordPiece::from_json_bytes(test_tokenizer_json(true, Some(5)).as_bytes()).unwrap();
         let mut ids = Vec::new();
         tok.encode_ids_into("hellohello", &mut ids);
         assert_eq!(ids, vec![1, 1]);
 
-        let tok_no_fix = FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
+        let tok_no_fix =
+            FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
         ids.clear();
         tok_no_fix.encode_ids_into("aaaaaaaaaaa", &mut ids);
         assert_eq!(ids, vec![0]);
@@ -1318,7 +1169,10 @@ mod tests {
             "model": {"type": "Unigram", "unk_id": 0, "vocab": [["<unk>", 0.0]]}
         }"#;
         let err = FastWordPiece::from_json_bytes(unigram.as_bytes()).unwrap_err();
-        assert!(err.to_string().contains("unsupported legacy tokenizer"), "{err}");
+        assert!(
+            err.to_string().contains("unsupported legacy tokenizer"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1382,7 +1236,8 @@ mod tests {
 
     #[test]
     fn normalizes_mixed_unicode_and_long_ascii_resume() {
-        let tok = FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
+        let tok =
+            FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
         let input = "Cafe\u{0301}\u{200b}\u{fffd} 👋 \u{20000} hello world hello world hello world hello world";
         let tokens = tok.tokenize_strings(input);
         assert_eq!(tokens[0], "cafe");
@@ -1422,5 +1277,33 @@ mod tests {
         assert_eq!(ids, vec![2, 3]);
         assert_eq!(tok.id_to_token(2), "hello");
         assert_eq!(tok.id_to_token(3), "world");
+    }
+
+    #[test]
+    fn encode_input_truncates_like_model2vec() {
+        let tok =
+            FastWordPiece::from_json_bytes(test_tokenizer_json(true, None).as_bytes()).unwrap();
+        assert_eq!(tok.median_token_length(), 4);
+        let ids = |text: &str, max: Option<usize>| {
+            let mut out = vec![99];
+            tok.encode_input(text, max, &mut out);
+            out
+        };
+        assert_eq!(ids("zzz hello world", None), vec![1, 2]);
+        // An unk token uses up one of the `max_length` tokens.
+        assert_eq!(ids("z hello world", Some(2)), vec![1]);
+        // The character budget is 1 * 4: exact, and counting leading spaces.
+        assert_eq!(ids("playing", Some(1)), vec![3]);
+        assert_eq!(ids("    play", Some(1)), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn rejects_an_id_shared_by_two_tokens() {
+        let json = test_tokenizer_json(true, None).replace(r#""world":2"#, r#""world":1"#);
+        let err = FastWordPiece::from_json_bytes(json.as_bytes()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("more than one token"),
+            "{err:#}"
+        );
     }
 }

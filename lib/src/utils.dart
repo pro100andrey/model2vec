@@ -2,6 +2,8 @@ import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'top_k.dart';
+
 /// Utilities for working with embedding vectors.
 // ignore: avoid_classes_with_only_static_members
 final class Model2VecUtils {
@@ -89,17 +91,16 @@ final class Model2VecUtils {
       return [];
     }
 
-    final scored = <({int index, double score})>[
-      for (var i = 0; i < candidates.length; i++)
-        (index: i, score: cosineSimilarity(query, candidates[i])),
+    final best = TopK(topK, candidates.length);
+    for (var i = 0; i < candidates.length; i++) {
+      final score = cosineSimilarity(query, candidates[i]);
+      if (threshold == null || score >= threshold) {
+        best.offer(i, score);
+      }
+    }
+    return [
+      for (final (:slot, :score) in best.drain()) (index: slot, score: score),
     ];
-    final ranked =
-        (threshold == null
-              ? scored
-              : scored.where((r) => r.score >= threshold).toList())
-          ..sort((a, b) => b.score.compareTo(a.score));
-
-    return ranked.take(math.min(topK, ranked.length)).toList(growable: false);
   }
 
   /// Reranks [candidates] against [query] with Maximal Marginal Relevance,

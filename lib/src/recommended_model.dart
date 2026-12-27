@@ -10,8 +10,8 @@ enum ModelFamily {
 /// A curated model recommendation from the Model2Vec catalog.
 ///
 /// This is editorial data (a friendly name, language and "best for" blurb) that
-/// only makes sense hand-curated — see `docs/adr/0003` for why the catalog is a
-/// hardcoded constant rather than fetched from Hugging Face.
+/// Hugging Face does not provide, so the catalog is a constant rather than
+/// fetched.
 final class RecommendedModel {
   /// Creates a catalog entry.
   const RecommendedModel({

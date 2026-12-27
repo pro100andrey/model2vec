@@ -71,8 +71,6 @@ pub struct SparseRows {
 #[derive(Debug, Clone)]
 pub struct SparseStaticModel {
     pub tokenizer: FastWordPiece,
-    median_token_length: usize,
-    unk_token_id: Option<usize>,
     config: SparseConfig,
     indptr: Vec<usize>,
     indices: Backing<u32>,
@@ -216,13 +214,16 @@ impl SparseStaticModel {
             &model::SPARSE_LOAD,
         )?;
         model::SPARSE_LOAD.set_phase(model::PHASE_PARSING);
-        let tokenizer_bytes = fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
+        let tokenizer_bytes =
+            fs::read(&files.tokenizer).context("failed to read tokenizer.json")?;
         let config_bytes = fs::read(&files.config).context("failed to read config.json")?;
-        let model_file = fs::File::open(&files.model).context("failed to open model.safetensors")?;
+        let model_file =
+            fs::File::open(&files.model).context("failed to open model.safetensors")?;
         // SAFETY: `model.safetensors` is treated as immutable on disk for the
         // lifetime of the read-only mapping stored in `Arc<Mmap>`.
-        let mmap =
-            Arc::new(unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?);
+        let mmap = Arc::new(
+            unsafe { Mmap::map(&model_file) }.context("failed to mmap model.safetensors")?,
+        );
         let loaded =
             Self::from_bytes_inner(&tokenizer_bytes, &mmap[..], &config_bytes, Some(&mmap))?;
         guard.complete();
@@ -250,7 +251,8 @@ impl SparseStaticModel {
         mmap: Option<&Arc<Mmap>>,
     ) -> Result<Self> {
         let tokenizer = FastWordPiece::from_json_bytes(tokenizer_bytes)?;
-        let tensors = SafeTensors::deserialize(model_bytes).context("failed to parse safetensors")?;
+        let tensors =
+            SafeTensors::deserialize(model_bytes).context("failed to parse safetensors")?;
         let tensor = |name: &str| {
             tensors.tensor(name).with_context(|| {
                 format!("{name} not found in model.safetensors; is this a dense Model2Vec model?")
@@ -365,12 +367,8 @@ impl SparseStaticModel {
                     .sum()
             })
             .collect();
-        let median_token_length = tokenizer.median_token_length();
-        let unk_token_id = tokenizer.unk_id();
         Ok(Self {
             tokenizer,
-            median_token_length,
-            unk_token_id,
             config,
             indptr,
             indices,
@@ -384,7 +382,7 @@ impl SparseStaticModel {
     }
 
     pub fn median_token_length(&self) -> usize {
-        self.median_token_length
+        self.tokenizer.median_token_length()
     }
 
     pub fn config(&self) -> &SparseConfig {
@@ -398,18 +396,8 @@ impl SparseStaticModel {
         tokens: &mut Vec<u32>,
         counts: &mut Vec<(u32, u32)>,
     ) {
-        tokens.clear();
         counts.clear();
-        let truncated = max_length
-            .map(|max_tok| model::truncate_str(text, max_tok, self.median_token_length))
-            .unwrap_or(text);
-        self.tokenizer.encode_ids_into(truncated, tokens);
-        if let Some(unk) = self.unk_token_id {
-            tokens.retain(|&id| id as usize != unk);
-        }
-        if let Some(max_tok) = max_length {
-            tokens.truncate(max_tok);
-        }
+        self.tokenizer.encode_input(text, max_length, tokens);
         tokens.sort_unstable();
         for run in tokens.chunk_by(|a, b| a == b) {
             counts.push((run[0], run.len() as u32));
@@ -460,10 +448,9 @@ impl SparseStaticModel {
             let count = count as f32;
             let id = id as usize;
             length += count * self.diagonal[id];
-            for k in self.indptr[id]..self.indptr[id + 1] {
-                scratch
-                    .sums
-                    .add(self.indices[k] as usize, count * self.data[k]);
+            let row = self.indptr[id]..self.indptr[id + 1];
+            for (&column, &value) in self.indices[row.clone()].iter().zip(&self.data[row]) {
+                scratch.sums.add(column as usize, count * value);
             }
         }
         let length_norm = length.max(1.0).powf(params.neg_length_exponent);
@@ -491,9 +478,9 @@ impl SparseStaticModel {
         Ok(())
     }
 
-    pub fn encode_query(
+    pub fn encode_query<S: AsRef<str> + Sync>(
         &self,
-        sentences: &[String],
+        sentences: &[S],
         max_length: Option<usize>,
         norm_coefficient: Option<f64>,
     ) -> Result<SparseRows> {
@@ -510,7 +497,7 @@ impl SparseStaticModel {
                 let mut indices = Vec::new();
                 let mut data = Vec::new();
                 let res = self.encode_query_into(
-                    &sentences[0],
+                    sentences[0].as_ref(),
                     max_length,
                     nc,
                     &mut scratch,
@@ -542,7 +529,7 @@ impl SparseStaticModel {
                     for text in chunk {
                         let before = indices.len();
                         let res = self.encode_query_into(
-                            text,
+                            text.as_ref(),
                             max_length,
                             nc,
                             &mut scratch,
@@ -563,9 +550,9 @@ impl SparseStaticModel {
         stitch_rows(parts, sentences.len())
     }
 
-    pub fn encode_document(
+    pub fn encode_document<S: AsRef<str> + Sync>(
         &self,
-        sentences: &[String],
+        sentences: &[S],
         max_length: Option<usize>,
         k1: Option<f64>,
         length_exponent: Option<f64>,
@@ -587,7 +574,7 @@ impl SparseStaticModel {
                 let mut indices = Vec::new();
                 let mut data = Vec::new();
                 let res = self.encode_document_into(
-                    &sentences[0],
+                    sentences[0].as_ref(),
                     max_length,
                     &params,
                     &mut scratch,
@@ -620,7 +607,7 @@ impl SparseStaticModel {
                     for text in chunk {
                         let before = indices.len();
                         let res = self.encode_document_into(
-                            text,
+                            text.as_ref(),
                             max_length,
                             &params,
                             &mut scratch,
@@ -866,7 +853,8 @@ mod tests {
             &[100.0, 2.0, 0.5, 3.0],
             Some("[4, 4]"),
         );
-        let config = br#"{"max_length": 2048, "k1": 0.2, "norm_coefficient": 2.0, "length_exponent": 0.4}"#;
+        let config =
+            br#"{"max_length": 2048, "k1": 0.2, "norm_coefficient": 2.0, "length_exponent": 0.4}"#;
         fs::write(dir.join("tokenizer.json"), TOKENIZER_JSON).unwrap();
         fs::write(dir.join("config.json"), config).unwrap();
         fs::write(dir.join("model.safetensors"), &model_bytes).unwrap();
@@ -898,17 +886,15 @@ mod tests {
         dense.extend_from_slice(&(padded.len() as u64).to_le_bytes());
         dense.extend_from_slice(&padded);
         dense.resize(dense.len() + 32, 0);
-        let err = SparseStaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &dense, cfg)
-            .unwrap_err();
+        let err =
+            SparseStaticModel::from_bytes(TOKENIZER_JSON.as_bytes(), &dense, cfg).unwrap_err();
         assert!(err.to_string().contains("dense Model2Vec"), "{err}");
     }
 
     #[test]
-    fn count_tokens_truncates_after_unk_removal() {
+    fn unk_tokens_count_towards_max_length() {
         let m = sparse_fixture();
-        let rows = m
-            .encode_query(&["zzz hello world".to_string()], Some(1), None)
-            .unwrap();
+        let rows = m.encode_query(&["zz hello world"], Some(2), None).unwrap();
         assert_eq!(rows.indices, vec![1]);
     }
 

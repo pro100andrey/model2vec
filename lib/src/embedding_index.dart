@@ -1,10 +1,12 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'utils.dart';
+import 'top_k.dart';
+import 'vector_store.dart';
 
-/// A single hit from [EmbeddingIndex.search]: the stored entry's id, its
-/// similarity to the query, and the payload stored alongside it (if any).
+/// A single hit from [EmbeddingIndex.search] or `SparseIndex.search`: the
+/// stored entry's id, its similarity to the query, and the payload stored
+/// alongside it (if any).
 final class SearchResult {
   /// Creates a search hit.
   const SearchResult(this.id, this.score, {this.payload});
@@ -12,7 +14,8 @@ final class SearchResult {
   /// The id the vector was stored under.
   final String id;
 
-  /// Cosine similarity to the query, in `[-1.0, 1.0]`.
+  /// Similarity to the query: cosine, in `[-1.0, 1.0]`, from an
+  /// [EmbeddingIndex]; an unbounded dot product from a `SparseIndex`.
   final double score;
 
   /// The document stored with the vector via `add(..., payload: ...)`, or
@@ -22,10 +25,6 @@ final class SearchResult {
   @override
   String toString() => 'SearchResult($id, ${score.toStringAsFixed(4)})';
 }
-
-/// One stored entry: the vector (a `Float32List`, or an `Int8List` when the
-/// index is quantized) and its optional payload.
-typedef _Entry = ({Object vector, String? payload});
 
 /// An in-memory index of embeddings for local semantic search / retrieval.
 ///
@@ -46,28 +45,38 @@ class EmbeddingIndex {
 
   final bool _quantized;
 
-  // id -> stored entry (vector + optional payload). Insertion order is
-  // preserved, which keeps [toBytes] output stable.
-  final _store = <String, _Entry>{};
-  int? _dimension;
+  // Slot of every id. Insertion order is preserved, which keeps [ids] and
+  // [toBytes] output stable while slots move.
+  final _slots = <String, int>{};
+
+  // Per slot: the id and payload of the vector stored there.
+  final _ids = <String>[];
+  final _payloads = <String?>[];
+
+  // Per slot: when its id was inserted. Orders equal scores, since slots move.
+  final _ranks = <int>[];
+  var _nextRank = 0;
+
+  // Null while the index is empty, when any dimension is accepted.
+  VectorStore? _vectors;
 
   /// Number of stored vectors.
-  int get length => _store.length;
+  int get length => _slots.length;
 
   /// Whether the index is empty.
-  bool get isEmpty => _store.isEmpty;
+  bool get isEmpty => _slots.isEmpty;
 
   /// Whether vectors are stored int8-quantized.
   bool get isQuantized => _quantized;
 
   /// Dimension of the stored vectors, or `null` while the index is empty.
-  int? get dimension => _dimension;
+  int? get dimension => _vectors?.dimension;
 
   /// The ids currently stored, in insertion order.
-  Iterable<String> get ids => _store.keys;
+  Iterable<String> get ids => _slots.keys;
 
   /// Whether [id] is present.
-  bool contains(String id) => _store.containsKey(id);
+  bool contains(String id) => _slots.containsKey(id);
 
   /// Stores [vector] under [id], replacing any existing entry for that id.
   ///
@@ -75,14 +84,31 @@ class EmbeddingIndex {
   /// return with the hit. Throws [ArgumentError] if [vector]'s length differs
   /// from the vectors already in the index.
   void add(String id, Float32List vector, {String? payload}) {
-    _checkDimension(vector.length);
-    _dimension = vector.length;
-    _store[id] = (
-      vector: _quantized
-          ? Model2VecUtils.quantizeToInt8(vector)
-          : Float32List.fromList(vector),
-      payload: payload,
+    if (_vectors != null && vector.length != dimension) {
+      throw ArgumentError(
+        'vector length ${vector.length} != index dimension $dimension',
+      );
+    }
+    final vectors = _vectors ??= VectorStore(
+      vector.length,
+      quantized: _quantized,
     );
+    final slot = _slots[id];
+    if (slot == null) {
+      vectors.add(vector);
+      _register(id, payload);
+    } else {
+      vectors.write(slot, vector);
+      _payloads[slot] = payload;
+    }
+  }
+
+  /// Records the entry of the vector just appended to [_vectors].
+  void _register(String id, String? payload) {
+    _slots[id] = _ids.length;
+    _ids.add(id);
+    _payloads.add(payload);
+    _ranks.add(_nextRank++);
   }
 
   /// Stores every entry in [entries]. See [add].
@@ -92,18 +118,37 @@ class EmbeddingIndex {
 
   /// Removes the entry for [id]. Returns `true` if it was present.
   bool remove(String id) {
-    final removed = _store.remove(id) != null;
-    if (_store.isEmpty) {
-      _dimension = null;
+    final slot = _slots.remove(id);
+    if (slot == null) {
+      return false;
+    }
+    if (_slots.isEmpty) {
+      clear();
+      return true;
     }
 
-    return removed;
+    // The store fills the gap with its last vector; follow the move.
+    _vectors!.removeAt(slot);
+    final lastId = _ids.removeLast();
+    final lastPayload = _payloads.removeLast();
+    final lastRank = _ranks.removeLast();
+    if (slot != _ids.length) {
+      _ids[slot] = lastId;
+      _payloads[slot] = lastPayload;
+      _ranks[slot] = lastRank;
+      _slots[lastId] = slot;
+    }
+    return true;
   }
 
   /// Removes all entries.
   void clear() {
-    _store.clear();
-    _dimension = null;
+    _slots.clear();
+    _ids.clear();
+    _payloads.clear();
+    _ranks.clear();
+    _nextRank = 0;
+    _vectors = null;
   }
 
   /// Returns the [topK] entries most similar to [query], most similar first.
@@ -111,16 +156,12 @@ class EmbeddingIndex {
   /// Throws [ArgumentError] if [query]'s length differs from the index's
   /// [dimension]. Returns an empty list for an empty index.
   List<SearchResult> search(Float32List query, {int topK = 5}) {
-    final scored = _scoreAll(query)..sort((a, b) => b.score.compareTo(a.score));
-    if (topK <= 0) {
-      return [];
+    final scores = _scoreAll(query);
+    final best = TopK(topK, scores.length, ranks: _ranks);
+    for (var slot = 0; slot < scores.length; slot++) {
+      best.offer(slot, scores[slot]);
     }
-
-    if (topK >= scored.length) {
-      return scored;
-    }
-
-    return scored.sublist(0, topK);
+    return _results(best);
   }
 
   /// Returns every entry whose similarity to [query] is `>= threshold`, most
@@ -129,48 +170,34 @@ class EmbeddingIndex {
     Float32List query, {
     required double threshold,
   }) {
-    final scored = _scoreAll(query).where((r) => r.score >= threshold).toList()
-      ..sort((a, b) => b.score.compareTo(a.score));
-    return scored;
+    final scores = _scoreAll(query);
+    final best = TopK(scores.length, scores.length, ranks: _ranks);
+    for (var slot = 0; slot < scores.length; slot++) {
+      if (scores[slot] >= threshold) {
+        best.offer(slot, scores[slot]);
+      }
+    }
+    return _results(best);
   }
 
-  List<SearchResult> _scoreAll(Float32List query) {
-    if (_store.isEmpty) {
-      return [];
+  Float64List _scoreAll(Float32List query) {
+    final vectors = _vectors;
+    if (vectors == null) {
+      return Float64List(0);
     }
 
-    if (query.length != _dimension) {
+    if (query.length != vectors.dimension) {
       throw ArgumentError(
-        'query length ${query.length} != index dimension $_dimension',
+        'query length ${query.length} != index dimension $dimension',
       );
     }
-
-    final results = <SearchResult>[];
-    for (final entry in _store.entries) {
-      final vector = _asFloat32(entry.value.vector);
-      results.add(
-        SearchResult(
-          entry.key,
-          Model2VecUtils.cosineSimilarity(query, vector),
-          payload: entry.value.payload,
-        ),
-      );
-    }
-
-    return results;
+    return vectors.cosineScores(query);
   }
 
-  Float32List _asFloat32(Object stored) => _quantized
-      ? Model2VecUtils.dequantizeInt8(stored as Int8List)
-      : stored as Float32List;
-
-  void _checkDimension(int length) {
-    if (_dimension != null && length != _dimension) {
-      throw ArgumentError(
-        'vector length $length != index dimension $_dimension',
-      );
-    }
-  }
+  List<SearchResult> _results(TopK best) => [
+    for (final (:slot, :score) in best.drain())
+      SearchResult(_ids[slot], score, payload: _payloads[slot]),
+  ];
 
   // --- persistence ---------------------------------------------------------
 
@@ -184,13 +211,14 @@ class EmbeddingIndex {
   /// Serializes the whole index — vectors and payloads — to a compact binary
   /// blob. Restore it with [EmbeddingIndex.fromBytes].
   Uint8List toBytes() {
-    final dim = _dimension ?? 0;
+    final dim = dimension ?? 0;
     final elemBytes = _quantized ? 1 : 4;
 
-    final idByteList = _store.keys.map(utf8.encode).toList(growable: false);
+    final idByteList = _slots.keys.map(utf8.encode).toList(growable: false);
     // Null payload is encoded via the _noPayload sentinel (no trailing bytes).
-    final payloadByteList = _store.values
-        .map((e) => e.payload == null ? null : utf8.encode(e.payload!))
+    final payloadByteList = _slots.values
+        .map((slot) => _payloads[slot])
+        .map((payload) => payload == null ? null : utf8.encode(payload))
         .toList(growable: false);
 
     var size = 4 + 1 + 1 + 4 + 4; // magic + version + flags + dim + count
@@ -212,24 +240,22 @@ class EmbeddingIndex {
     o += 1;
     data.setUint32(o, dim, .little);
     o += 4;
-    data.setUint32(o, _store.length, .little);
+    data.setUint32(o, _slots.length, .little);
     o += 4;
 
     var e = 0;
-    for (final stored in _store.values) {
+    for (final slot in _slots.values) {
       final idBytes = idByteList[e];
       data.setUint32(o, idBytes.length, .little);
       o += 4;
       bytes.setRange(o, o + idBytes.length, idBytes);
       o += idBytes.length;
       if (_quantized) {
-        final q = stored.vector as Int8List;
-        for (var i = 0; i < dim; i++) {
-          data.setInt8(o, q[i]);
-          o += 1;
-        }
+        final q = Uint8List.sublistView(_vectors!.bytesAt(slot));
+        bytes.setRange(o, o + dim, q);
+        o += dim;
       } else {
-        final f = stored.vector as Float32List;
+        final f = _vectors!.floatsAt(slot);
         for (var i = 0; i < dim; i++) {
           data.setFloat32(o, f[i], .little);
           o += 4;
@@ -338,24 +364,20 @@ class EmbeddingIndex {
       }
       final id = utf8.decode(Uint8List.sublistView(bytes, o, o + idLen));
       o += idLen;
-      if (index._store.containsKey(id)) {
+      if (index.contains(id)) {
         throw ArgumentError('corrupt EmbeddingIndex blob: duplicate id "$id"');
       }
-      final Object vector;
+      final vectors = index._vectors ??= VectorStore(dim, quantized: quantized);
       if (quantized) {
-        final q = Int8List(dim);
-        for (var i = 0; i < dim; i++) {
-          q[i] = data.getInt8(o);
-          o += 1;
-        }
-        vector = q;
+        vectors.addBytes(Int8List.sublistView(bytes, o, o + dim));
+        o += dim;
       } else {
         final f = Float32List(dim);
         for (var i = 0; i < dim; i++) {
           f[i] = data.getFloat32(o, .little);
           o += 4;
         }
-        vector = f;
+        vectors.add(f);
       }
 
       String? payload;
@@ -375,7 +397,7 @@ class EmbeddingIndex {
         }
       }
 
-      index._store[id] = (vector: vector, payload: payload);
+      index._register(id, payload);
     }
 
     if (o != bytes.length) {
@@ -383,8 +405,6 @@ class EmbeddingIndex {
         'corrupt EmbeddingIndex blob: ${bytes.length - o} trailing bytes',
       );
     }
-
-    index._dimension = count > 0 ? dim : null;
 
     return index;
   }
